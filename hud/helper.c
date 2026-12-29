@@ -46,24 +46,58 @@ static int want;
 
 int ihu_main(void) { return 0; }                       /* for crt0.c, which is in here for memcpy */
 
+static void set_state(u32 s) { __atomic_store_n(&share->state, s, __ATOMIC_RELEASE); }
+static void refuse(u32 why)
+{
+  if (__atomic_load_n(&share->state, __ATOMIC_RELAXED) >= HUD_REFUSED) return;
+  __atomic_store_n(&share->why, why, __ATOMIC_RELAXED);
+  set_state(HUD_REFUSED);
+}
+
 /* ---- faults ---- */
 static u32 slots[2];                                   /* the stack at the beginning of what is guarded: on our thread, on the car's */
+static int in_car;                                     /* set while inside a DIMManager call that may hold locks; event thread only */
+static int tls_failed;
+static DWORD tls_slot = 0xFFFFFFFFu;
+static void *(*tls_get)(DWORD);
+static BOOL (*tls_set)(DWORD, void *);
+
+static int guard_call(int idx, void (*fn)(void *), void *arg)
+{
+  if (!tls_set(tls_slot, (void *)(size_t)(idx + 1))) {
+    if (idx == 1) in_car = 1;
+    __atomic_store_n(&tls_failed, 1, __ATOMIC_RELEASE);
+    return 1;
+  }
+  int r = guarded(&slots[idx], fn, arg);
+  tls_set(tls_slot, 0);
+  return r;
+}
+
 static LONG on_fault(void **info)
 {
+  static int fault_taken;
   if (!info || !info[0] || !info[1]) return 0;
   const DWORD *r = info[0];                            /* EXCEPTION_RECORD */
   DWORD *c = info[1];                                  /* CONTEXT: flags, r0 to r12, sp, lr, pc, psr */
-  if (r[1] & 0x66u || (r[0] != 0x80000002u && (r[0] & 0xFFFF0000u) != 0xC0000000u) || r[0] == 0xC0000027u || r[0] == 0xC0000029u) return 0;     /* only what the processor stopped at: no unwinding, and no C++ exception, which the car's code catches itself */
-  for (int i = 0; i < 2; i++) {
-    u32 sp = slots[i];
-    if (!sp || c[14] > sp || sp - c[14] > 0x10000) continue;      /* another thread's, and none of our business */
-    if (!share->fault) { share->fault_at = c[16]; share->fault = r[0]; }
-    c[1] = 1; c[5] = (u32)(size_t)&slots[i]; c[14] = sp;
-    c[16] = (u32)(size_t)guarded_back & ~1u;
-    c[17] = (c[17] & ~0x0600FC00u) | 0x20u;            /* Thumb, in the middle of no IT block */
-    return -1;                                         /* EXCEPTION_CONTINUE_EXECUTION */
+  if (r[1] & 0x7Fu || (r[0] != 0x80000002u && (r[0] & 0xFFFF0000u) != 0xC0000000u) || r[0] == 0xC0000025u || r[0] == 0xC0000027u || r[0] == 0xC0000029u) return 0;     /* only continuable processor faults: no noncontinuable, unwinding, or C++ exceptions */
+  DWORD le = GetLastError();
+  size_t tag = (size_t)tls_get(tls_slot);
+  if (tag != 1 && tag != 2) { SetLastError(le); return 0; }      /* another thread's, and none of our business */
+  int i = (int)(tag - 1);
+  u32 sp = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+  if (!sp) { SetLastError(le); return 0; }
+  __atomic_store_n(&slots[i], 0, __ATOMIC_RELEASE);
+  tls_set(tls_slot, 0);
+  SetLastError(le);
+  if (!__atomic_exchange_n(&fault_taken, 1, __ATOMIC_ACQ_REL)) {
+    __atomic_store_n(&share->fault_at, c[16], __ATOMIC_RELAXED);
+    __atomic_store_n(&share->fault, r[0], __ATOMIC_RELEASE);
   }
-  return 0;
+  c[1] = 1; c[5] = (u32)(size_t)&slots[i]; c[14] = sp;
+  c[16] = (u32)(size_t)guarded_back & ~1u;
+  c[17] = (c[17] & ~0x0600FC00u) | 0x20u;              /* Thumb, in the middle of no IT block */
+  return -1;                                           /* EXCEPTION_CONTINUE_EXECUTION */
 }
 
 /* ---- is it the program that was read ---- */
@@ -112,7 +146,7 @@ static void find_handler(void *unused)
 }
 
 /* ---- what is handed over ---- */
-static u32 sign[40], images[40], road[40], leave[40], lanes[40], head[8], items[40];
+static u32 sign[40], images[40], road[40], leave[40], lanes[40], head[16], items[40];
 static void ints(u32 *o, int at, int n, int first, int others)
 {
   int *(*at_int)(void *, int) = CALL(int *(*)(void *, int), W(car->int_at));
@@ -134,6 +168,7 @@ static void ask_to_draw(int hud_kind, int dim)
   static const wchar_t none[] = L"";
   u32 *const all[5] = { sign, images, road, leave, lanes };
   hud_turn *t = &next.of;
+  in_car = 1;
   for (int i = 0; i < 5; i++) { memset(all[i], 0, sizeof sign); CALL(void *(*)(void *), car->make[i])(all[i]); }
   sign[1] = 3;
   ints(sign, 2, 16, 1, 0); set_int(sign, 2, 1, 7); set_int(sign, 2, 2, 10);
@@ -163,6 +198,7 @@ static void ask_to_draw(int hud_kind, int dim)
   }
   CALL(int (*)(void *, void *, void *, void *, void *, int), car->draw)(sign, images, road, leave, lanes, 0);
   for (int i = 4; i >= 0; i--) CALL(void (*)(void *), car->drop[i])(all[i]);
+  in_car = 0;
 }
 
 /* the ten places: 0 to 2 the driver display's lines, 3 its large arrow, 4 its lanes, 5 its small arrow, 7 the head-up display's line, 8 its arrow, 9 its lanes */
@@ -173,6 +209,7 @@ static int show(const drawn *d, int have, int dim)      /* d 0 or have without M
   int away = have < 0, picture = !away && d && have & MAIN;
   if (!picture) have = 0;
   memset(head, 0, sizeof head); memset(items, 0, sizeof items);
+  in_car = 1;
   CALL(void *(*)(void *), car->make_head)(head); CALL(void *(*)(void *), car->make_items)(items);
   head[1] = away ? 0 : have & DIM_LANES && dim == 1 ? 2 : 1; head[2] = 1; head[3] = 10;
   for (int i = 0; i < 16; i++) {
@@ -190,6 +227,7 @@ static int show(const drawn *d, int have, int dim)      /* d 0 or have without M
   items[10] = away ? 0 : (u32)-1; items[11] = 0; set_byte(items, 48, picture);
   int ok = CALL(int (*)(void *, void *), car->area)(head, items) == 1;
   CALL(void (*)(void *), car->drop_items)(items);
+  in_car = 0;
   return ok;
 }
 
@@ -197,9 +235,13 @@ static int show(const drawn *d, int have, int dim)      /* d 0 or have without M
 static u32 length_of(const drawn *d, u32 keeper, int kind)      /* of a picture, 0: not there (yet) */
 {
   u32 n = 0;
+  in_car = 1;
   int table = d->cross ? CALL(int (*)(void *, int, int), car->find)((void *)(size_t)keeper, ROUTE, (int)d->cross) : -1;
+  in_car = 0;
   if (table < 0) return 0;
+  in_car = 1;
   const u8 *p = CALL(const u8 *(*)(void *, int, int, int, u32 *), car->read)((void *)(size_t)keeper, table, kind, 0, &n);
+  in_car = 0;
   return p && n >= 8 && n < 0x60000 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G' ? n : 0;
 }
 static int have_of(const drawn *d, u32 keeper)         /* What there is of it. The message to the display has room for 0x64000 bytes: what does not fit is left out, the least first */
@@ -224,17 +266,22 @@ static int same_words(const hud_turn *a, const hud_turn *b) { return !memcmp(a->
 static void work(void *unused)
 {
   (void)unused;
-  u32 data = W(car->data);
-  idle_at = GetTickCount() | 1;
+  u32 data = W(car->data), t = GetTickCount();
+  idle_at = t ? t : 1;
   if (!data || data & 3) return;
-  u32 state = W(data + 52), keeper = W(data + car->pictures), queue = W(data + car->queue), t = GetTickCount();
-  if (!state || !keeper || !queue || CALL(int (*)(void *), car->connected)((void *)(size_t)state) != 1) return;      /* the display is not awake */
+  u32 state = W(data + 52), keeper = W(data + car->pictures), queue = W(data + car->queue);
+  if (!state || (state & 3) || !keeper || (keeper & 3) || !queue || (queue & 3)) return;      /* the display is not awake */
+  in_car = 1;
+  int conn = CALL(int (*)(void *), car->connected)((void *)(size_t)state);
+  in_car = 0;
+  if (conn != 1) return;
   int hud = (int)W(state + 200), dim = (int)W(state + 196);
   share->hud = (u32)hud; share->dim = (u32)dim;
   if (!want) {
     if (sent && !show(0, -1, dim)) return;             /* again with the next event */
-    if (sent || waiting) CALL(int (*)(int), car->forget)(ROUTE);
-    sent = sent_have = 0; asked = waiting = lost_signs = 0; cur.cross = next.cross = 0; share->shown = 0;
+    if (sent || waiting) { in_car = 1; CALL(int (*)(int), car->forget)(ROUTE); in_car = 0; }
+    sent = sent_have = 0; asked = waiting = lost_signs = 0; cur.cross = next.cross = 0;
+    __atomic_store_n(&share->shown, 0, __ATOMIC_RELEASE);
     return;
   }
   if (hud != 2 && hud != 4 && hud != 5) return;        /* DIMManager knows of no head-up display */
@@ -249,7 +296,7 @@ static void work(void *unused)
     if (!now.arrow || waiting >= 16 || cross >= 0x7FFFFFF0) asked = now.turn;      /* words only. The car keeps 20 signs: some are left to its own navigation */
     else if (fits) {
       memcpy(&next.of, &now, sizeof now);
-      next.cross = ++cross; next.at = t; next.dim_lanes = next.hud_lanes = 0;
+      next.at = t; next.cross = ++cross; next.dim_lanes = next.hud_lanes = 0;
       if (now.lanes > 0 && now.lanes <= HUD_LANES && (dim == 1 || dim == 2)) { next.dim_lanes = dim == 1 ? 4 : 6; next.hud_lanes = hud == 4 ? 12 : 9; }
       ask_to_draw(hud, dim);
       waiting++; asked = now.turn; share->pictures++;
@@ -267,23 +314,28 @@ static void work(void *unused)
   if (!other && have == sent_have && t - sent_at < 2000) return;
   sent = 1;                                            /* before the call: it is to be taken away also if something goes wrong in it */
   if (!show(cur.cross ? &cur : 0, have, dim)) return;
-  memcpy(&said, &now, sizeof now); sent_at = t; sent_have = have; share->areas++; share->shown = have & MAIN ? 2 : 1;
+  memcpy(&said, &now, sizeof now); sent_at = t; sent_have = have; share->areas++;
+  __atomic_store_n(&share->shown, have & MAIN ? 2 : 1, __ATOMIC_RELEASE);
   if (have & MAIN) waiting = next.cross != 0;          /* with a sign that is shown the car forgets those before it */
 }
+static int cleared;
 static void clear_only(void *unused)                   /* after a fault: one call, with nothing that is not needed for it */
 {
   (void)unused;
-  u32 data = W(car->data), state = data ? W(data + 52) : 0;
-  if (state) show(0, -1, (int)W(state + 196));
+  u32 data = W(car->data);
+  if (!data || (data & 3)) return;
+  u32 state = W(data + 52);
+  if (!state || (state & 3) || CALL(int (*)(void *), car->connected)((void *)(size_t)state) != 1) return;
+  cleared = show(0, -1, (int)W(state + 196));
 }
 
 /* An event of the car's kind: what it begins with, and of its functions the first two are ours. One at a time. */
-static u32 event[8], event_calls[9], events_lost;
+static u32 event[16], event_calls[9], events_lost;
 static volatile int on_way, ran, proven;               /* proven: the first one, which did nothing, came to the right place */
 static void *event_end(u32 *e, u32 flags)
 {
   (void)flags;                                         /* the memory is ours, and stays */
-  if (!ran) events_lost++;
+  if (!ran) __atomic_fetch_add(&events_lost, 1, __ATOMIC_RELAXED);
   __atomic_store_n(&on_way, 0, __ATOMIC_RELEASE);
   return e;
 }
@@ -291,11 +343,18 @@ static void event_run(u32 *e, u32 to)
 {
   (void)e;
   ran = 1;
-  if (to != handler) { events_lost++; return; }
+  if (to != handler) { __atomic_fetch_add(&events_lost, 1, __ATOMIC_RELAXED); return; }
   if (!proven) { proven = 1; return; }
-  if (clearing) { guarded(&slots[1], clear_only, 0); clearing = 2; share->shown = 0; return; }
-  if (!guarded(&slots[1], work, 0)) return;
-  clearing = 1;
+  if (clearing) {
+    cleared = 0;
+    int faulted = guard_call(1, clear_only, 0);
+    clearing = 2;
+    if (!faulted && cleared) __atomic_store_n(&share->shown, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  in_car = 0;
+  if (!guard_call(1, work, 0)) return;
+  clearing = (sent && !in_car) ? 1 : 2;
 }
 static void post(void *unused)
 {
@@ -325,39 +384,92 @@ static DWORD stay(void *unused)
   static wchar_t me[260];
   static HANDLE module;
   (void)unused;
-  if (GetModuleFileNameW(ihu_instance, me, 260)) module = LoadLibraryW(me);      /* whatever becomes of the app: this stays loaded */
+  DWORD mn = GetModuleFileNameW(ihu_instance, me, 260);
+  if (mn > 0 && mn < 260) module = LoadLibraryW(me);   /* whatever becomes of the app: this stays loaded */
   HANDLE core = LoadLibraryW(L"coredll.dll"), map = CreateFileMappingW(INVALID_HANDLE_VALUE, 0, 4 /* PAGE_READWRITE */, 0, HUD_SHARE_SIZE, HUD_SHARE);
   void *(*net)(DWORD, void *) = core ? GetProcAddressW(core, L"AddVectoredExceptionHandler") : 0;
+  DWORD (*unnet)(void *) = core ? GetProcAddressW(core, L"RemoveVectoredExceptionHandler") : 0;
+  DWORD (*tls_alloc)(void) = core ? GetProcAddressW(core, L"TlsAlloc") : 0;
+  DWORD (*tls_call)(DWORD, DWORD) = core ? GetProcAddressW(core, L"TlsCall") : 0;
+  BOOL (*tls_free)(DWORD) = core ? GetProcAddressW(core, L"TlsFree") : 0;
+  tls_get = core ? GetProcAddressW(core, L"TlsGetValue") : 0;
+  tls_set = core ? GetProcAddressW(core, L"TlsSetValue") : 0;
   share = map ? MapViewOfFile(map, 6 /* read and write */, 0, 0, 0) : 0;
-  if (!module || !share || share->magic != HUD_MAGIC || share->helper != HUD_HELPER) return 0;      /* nobody of ours has asked for it */
-  share->state = HUD_LOOKING;
-  if (!net || !net(1, (void *)on_fault)) { share->why = WHY_NO_NET; share->state = HUD_REFUSED; return 0; }
-  if (guarded(&slots[0], look, 0)) car = 0;
-  if (!car) { share->state = share->fault ? HUD_FAULT : HUD_REFUSED; return 0; }
+  if (!module || !share || __atomic_load_n(&share->magic, __ATOMIC_ACQUIRE) != HUD_MAGIC || share->helper != HUD_HELPER) {
+    if (share) { UnmapViewOfFile(share); share = 0; }
+    if (map) CloseHandle(map);
+    if (core) FreeLibrary(core);
+    return 0;                                          /* nobody of ours has asked for it */
+  }
+  set_state(HUD_LOOKING);
+  if (tls_get && tls_set) tls_slot = tls_alloc ? tls_alloc() : (tls_call ? tls_call(0, 0) : 0xFFFFFFFFu);
+  void *veh = (tls_slot != 0xFFFFFFFFu && net) ? net(1, (void *)on_fault) : 0;
+  if (!veh) {
+    if (tls_slot != 0xFFFFFFFFu) {
+      if (tls_free) tls_free(tls_slot);
+      else if (tls_call) tls_call(1, tls_slot);
+      tls_slot = 0xFFFFFFFFu;
+    }
+    refuse(WHY_NO_NET);
+    UnmapViewOfFile(share); share = 0;
+    CloseHandle(map);
+    FreeLibrary(core);
+    return 0;
+  }
+  if (guard_call(0, look, 0)) car = 0;
+  if (!car) {
+    int removed = unnet && unnet(veh);
+    if (__atomic_load_n(&share->fault, __ATOMIC_ACQUIRE)) set_state(HUD_FAULT);
+    else {
+      if (__atomic_load_n(&tls_failed, __ATOMIC_ACQUIRE)) __atomic_store_n(&share->why, WHY_NO_NET, __ATOMIC_RELAXED);
+      set_state(HUD_REFUSED);
+    }
+    if (removed) {
+      if (tls_free) tls_free(tls_slot);
+      else if (tls_call) tls_call(1, tls_slot);
+      tls_slot = 0xFFFFFFFFu;
+      UnmapViewOfFile(share); share = 0;
+      CloseHandle(map);
+      FreeLibrary(core);
+    }
+    return 0;
+  }
 
   u32 app = 0, heard = GetTickCount() - 10000, no_handler = 0;
+  int quick = 0;
   for (;;) {
-    int quick = want && (next.cross ? GetTickCount() - next.at < 10000 : now.turn != asked);      /* a sign is being drawn. After ten seconds it is only looked for with the words */
     Sleep(quick ? 100 : 200);
-    __atomic_store_n(&share->beat, share->beat + 1, __ATOMIC_RELEASE);
-    u32 t = GetTickCount(), a = share->app_beat;
+    u32 beat = __atomic_load_n(&share->beat, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&share->beat, beat, __ATOMIC_RELEASE);
+    u32 t = GetTickCount(), a = __atomic_load_n(&share->app_beat, __ATOMIC_ACQUIRE);
     if (a != app) { app = a; heard = t; }
-    if (share->fault) share->state = HUD_FAULT;
-    else if (events_lost > 5) { share->why = WHY_LOST; share->state = HUD_REFUSED; }
+    if (__atomic_load_n(&share->fault, __ATOMIC_ACQUIRE)) set_state(HUD_FAULT);
+    else if (__atomic_load_n(&tls_failed, __ATOMIC_ACQUIRE)) refuse(WHY_NO_NET);
+    else if (__atomic_load_n(&events_lost, __ATOMIC_RELAXED) > 5 && __atomic_load_n(&share->state, __ATOMIC_RELAXED) < HUD_REFUSED) refuse(WHY_LOST);
     if (__atomic_load_n(&on_way, __ATOMIC_ACQUIRE)) continue;
-    if (share->state >= HUD_REFUSED && clearing != 1) continue;
-    if (proven && share->state == HUD_LOOKING) share->state = HUD_READY;
+    quick = want && (next.cross ? t - next.at < 10000 : now.turn != asked);      /* a sign is being drawn. After ten seconds it is only looked for with the words */
+    u32 st = __atomic_load_n(&share->state, __ATOMIC_RELAXED);
+    if (st >= HUD_REFUSED && clearing != 1) continue;
+    if (proven && st == HUD_LOOKING) set_state(HUD_READY);
     if (proven) {
       take(&now);
       want = now.active && t - heard < 3000;
+      quick = want && (next.cross ? t - next.at < 10000 : now.turn != asked);
       if (!want && !sent && !waiting && !clearing) continue;       /* nothing to do: DIMManager is left in peace */
-      if (want && idle_at && t - idle_at < 1000) continue;         /* the display was asleep a moment ago */
+      if (want && !clearing && idle_at && t - idle_at < 1000) continue;      /* the display was asleep a moment ago */
       if (want && !clearing && !quick && sent && same_words(&said, &now) && t - sent_at < 2000 && (sent_have || !cur.cross)) continue;
     }
-    if (guarded(&slots[0], find_handler, 0)) continue;
-    if (!handler) { if (!sent && !proven && ++no_handler > 100) { share->why = WHY_OBJECTS; share->state = HUD_REFUSED; } continue; }
+    if (guard_call(0, find_handler, 0)) { if (clearing == 1) clearing = 2; continue; }
+    if (!handler) {
+      if (clearing == 1) clearing = 2;
+      else if (!sent && !proven && ++no_handler > 100) refuse(WHY_OBJECTS);
+      continue;
+    }
     ran = 0; __atomic_store_n(&on_way, 1, __ATOMIC_RELEASE);
-    if (guarded(&slots[0], post, 0)) events_lost = 6;      /* on_way stays: whose the event is now is not known */
+    if (guard_call(0, post, 0)) {
+      if (!__atomic_load_n(&tls_failed, __ATOMIC_ACQUIRE)) __atomic_store_n(&events_lost, 6, __ATOMIC_RELAXED);
+      if (clearing == 1) clearing = 2;
+    }      /* on_way stays: whose the event is now is not known */
   }
 }
 

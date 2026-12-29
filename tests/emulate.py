@@ -2960,6 +2960,7 @@ def story_154():
     hud_on(); open(os.path.join(DATA, "hud.try"), "w").close(); Hud.kind = 5; start(); place(4); every.append(Hud.live)
     p = new_phone(); plug(p); check("a picture", session(p)); p.message(9, 0x8004, pb((1, "Main Street"), (2, 1), (3, 4))); advance(5000)
     check("it is left alone, and said so", not Hud.loads and not Hud.asked and "left alone until the setting is chosen anew" in the_log())
+    emit("command(int,int)", 29, 0); advance(200); check("switching it off does not clear the mark", hud_mark())
     emit("command(int,int)", 29, 1); advance(4000); check("chosen anew: once more", len(Hud.loads) == 1 and Hud.turn()["active"] == 1, Hud.loads)
     Hud.state = 4; w32(Hud.at + 28, 0xC0000005, 0x1234); advance(1000); check("a fault in the helper: in the log, and a mark", "a fault in the helper, caught: c0000005 at 1234" in the_log() and hud_mark()); unplug(); advance(2500)
 
@@ -2968,7 +2969,7 @@ def story_155():
     """a helper from before is in DIMManager already"""
     hud_on(); Hud.kind = 2; Hud.at = alloc(4096); Hud.runs = True; w32(Hud.at, 0x48554431, 9 if CPU == "A15" else 1); start(); place(4); every.append(Hud.live)
     p = new_phone(); plug(p); check("a picture", session(p)); p.message(9, 0x8004, pb((1, "Main Street"), (2, 1), (3, 4))); advance(6000)
-    if CPU == "A15": check("of another version: no second one beside it, and it is told nothing", not Hud.loads and not Hud.turn()["active"] and "another version (9)" in the_log())
+    if CPU == "A15": check("of another version: no second one beside it, and it is told nothing", not Hud.loads and not Hud.turn()["active"] and not u32(Hud.at + 48) and not u32(Hud.at + 52) and "another version (9)" in the_log())
     else: check("of this version: it is used as it is", not Hud.loads and Hud.turn()["active"] == 1 and "the helper is there already" in the_log(), Hud.turn())
     unplug(); advance(2500)
 

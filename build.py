@@ -92,7 +92,7 @@ def program(test=False):
     os.makedirs(os.path.join(out, "service"), exist_ok=True)
     os.makedirs(os.path.join(out, "hud"), exist_ok=True)
     helper = [obj("helper.c", "hud"), obj("guard.s", "hud")]
-    mine += [(tc.cc + tc.cflags + inc + ["-Wall", "-Wextra"], os.path.join(HERE, "hud", "helper.c"), helper[0], False), (tc.cc, os.path.join(HERE, "hud", "guard.s"), helper[1], False)]
+    mine += [(tc.cc + tc.cflags + inc + ["-Wall", "-Wextra"], os.path.join(HERE, "hud", "helper.c"), helper[0], False), (tc.cc + ["-mfpu=vfpv3-d16"], os.path.join(HERE, "hud", "guard.s"), helper[1], False)]
     compile_all(jobs + mine)
     tc.link(HUD, helper, ["coredll"], "hud_arm_entry")
     service = tc.link(SERVICE, [mine[0][2], obj(os.path.join(CORE, "util.c"))], ["coredll"])

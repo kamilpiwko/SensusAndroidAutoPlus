@@ -12,7 +12,8 @@
 #include "round.h"
 #include "../hud/wire.h"
 
-static volatile int hold, closing, state;                     /* state 0: not begun, 1: the thread runs, 2: it has given up in this run */
+static volatile int hold, closing, state, bad_exit;           /* state 0: not begun, 1: the thread runs, 2: it has given up in this run */
+static HANDLE share_map;
 static hud_share *share;
 
 static void marker(wchar_t *w) { wsprintfW(w, L"%shud.try", g_data); }
@@ -23,17 +24,17 @@ static void mark(int on)
   if (!on) { DeleteFileW(w); return; }
   log_flush();
   HANDLE f = CreateFileW(w, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | 0x80000000u, 0);      /* written through, as in guide.c */
-  if (f != INVALID_HANDLE_VALUE) { FlushFileBuffers(f); CloseHandle(f); }
+  if (f != INVALID_HANDLE_VALUE) { DWORD put = 0; WriteFile(f, "1", 1, &put, 0); FlushFileBuffers(f); CloseHandle(f); }
 }
 void hud_check(void)                                   /* at the start, as guide_check */
 {
   wchar_t w[320];
   marker(w);
   if (!ihu_file_exists(w)) return;
-  hold = 1;
+  __atomic_store_n(&hold, 1, __ATOMIC_RELEASE);
   LOGE("[hud] the last run ended badly with the head-up display: it is left alone until the setting is chosen anew");
 }
-void hud_dare(void) { if (hold) { mark(0); hold = 0; } }
+void hud_dare(void) { if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) { mark(0); __atomic_store_n(&bad_exit, 0, __ATOMIC_RELEASE); __atomic_store_n(&hold, 0, __ATOMIC_RELEASE); } }
 
 /* ---- a turn in the car's numbers: what DIMManager's own tables make of them is an arrow of the car's. 0: there is no arrow, only words ---- */
 static int hud_sign(hud_turn *t, int sign, int angle)
@@ -118,7 +119,7 @@ static void turn_of(hud_turn *t, const ui_state *u)
   static u32 number;
   static char s[400];
   memset(t, 0, sizeof *t);
-  t->active = g_set.hud_guidance && !closing && u->stage == AA_RUNNING && u->guiding;
+  t->active = g_set.hud_guidance && !__atomic_load_n(&closing, __ATOMIC_ACQUIRE) && u->stage == AA_RUNNING && u->guiding;
   if (!t->active) return;
   t->arrow = hud_sign(t, u->sign, u->exit_angle);
   if (!t->arrow) t->symbol = t->direction = t->keep_left = t->link = t->plot = t->route = 0;
@@ -138,15 +139,21 @@ static void turn_of(hud_turn *t, const ui_state *u)
 static void tell(const hud_turn *t)
 {
   static hud_turn told;
-  if (memcmp(&told, t, sizeof told)) {
-    u32 q = share->seq | 1;
-    __atomic_store_n(&share->seq, q, __ATOMIC_RELAXED);
+  static int have_told;
+  hud_share *s = __atomic_load_n(&share, __ATOMIC_ACQUIRE);
+  if (!s) return;
+  if (!have_told || memcmp(&told, t, sizeof told)) {
+    u32 q = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
+    q = (q & 1) ? q + 2 : q + 1;
+    __atomic_store_n(&s->seq, q, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    memcpy(&share->turn, t, sizeof *t);
-    __atomic_store_n(&share->seq, q + 1, __ATOMIC_RELEASE);
+    memcpy(&s->turn, t, sizeof *t);
+    __atomic_store_n(&s->seq, q + 1, __ATOMIC_RELEASE);
     memcpy(&told, t, sizeof told);
+    have_told = 1;
   }
-  __atomic_store_n(&share->app_beat, share->app_beat + 1, __ATOMIC_RELEASE);
+  u32 beat = __atomic_load_n(&s->app_beat, __ATOMIC_RELAXED) + 1;
+  __atomic_store_n(&s->app_beat, beat, __ATOMIC_RELEASE);
 }
 
 /* ---- the car ---- */
@@ -169,11 +176,15 @@ static int fitted(void)                                /* what the car's setting
   return k;
 }
 
-static int alive(void)                                 /* 1: a helper runs in DIMManager */
+static int alive(hud_share *s)                         /* 1: a helper runs in DIMManager */
 {
-  u32 b = share->beat;
+  u32 b = __atomic_load_n(&s->beat, __ATOMIC_ACQUIRE);
   if (!b) return 0;
-  for (int i = 0; i < 10; i++) { Sleep(200); if (share->beat != b) return 1; }
+  for (int i = 0; i < 10; i++) {
+    if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) return 0;
+    Sleep(200);
+    if (__atomic_load_n(&s->beat, __ATOMIC_ACQUIRE) != b) return 1;
+  }
   return 0;
 }
 
@@ -183,19 +194,29 @@ static int load_it(void)
   wchar_t from[320], to[64];
   DWORD n = 0, m = 0, put = 0;
   HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, 0, 4 /* PAGE_READWRITE */, 0, HUD_SHARE_SIZE, HUD_SHARE);
-  share = map ? MapViewOfFile(map, 6 /* read and write */, 0, 0, 0) : 0;
-  if (!share) { LOGE("[hud] no memory to share, error %u", GetLastError()); return 0; }
-  if (share->magic == HUD_MAGIC && alive()) {          /* from an earlier run of the app */
-    if (share->helper != HUD_HELPER) { LOGE("[hud] the helper of another version (%u) is in the car's DIMManager until the unit restarts: nothing is shown before that", share->helper); return 0; }
-    LOG("[hud] the helper is there already, state %u", share->state);
+  hud_share *s = map ? MapViewOfFile(map, 6 /* read and write */, 0, 0, 0) : 0;
+  if (!s) {
+    if (map) CloseHandle(map);
+    LOGE("[hud] no memory to share, error %u", GetLastError());
+    return 0;
+  }
+  if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == HUD_MAGIC && alive(s)) {          /* from an earlier run of the app */
+    if (s->helper != HUD_HELPER) {
+      LOGE("[hud] the helper of another version (%u) is in the car's DIMManager until the unit restarts: nothing is shown before that", s->helper);
+      goto fail;
+    }
+    LOG("[hud] the helper is there already, state %u", __atomic_load_n(&s->state, __ATOMIC_ACQUIRE));
+    share_map = map;
+    __atomic_store_n(&share, s, __ATOMIC_RELEASE);
     return 1;
   }
+  if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) goto fail;
   u32 id = car_process_id("DIMManager.exe");
-  if (!id) { LOG("[hud] the car's DIMManager is not found: nothing is shown"); return 0; }
+  if (!id) { LOG("[hud] the car's DIMManager is not found: nothing is shown"); goto fail; }
   HANDLE core = dll_load("coredll.dll");
   HANDLE (*load)(HANDLE, const wchar_t *) = dll_function(core, "CeLoadLibraryInProcess");
   HANDLE (*open)(DWORD, BOOL, DWORD) = dll_function(core, "OpenProcess");
-  if (!load || !open) return 0;
+  if (!load || !open) goto fail;
   /* into memory: a file on the disk that DIMManager holds would be in the way of the app's next update */
   wsprintfW(from, L"%sAAProdigyHud.dll", g_app);
   wsprintfW(to, helper, HUD_HELPER);
@@ -207,27 +228,35 @@ static int load_it(void)
   }
   if (a) ihu_free(a);
   if (b) ihu_free(b);
-  if (!there) { LOGE("[hud] the helper cannot be put into \\Temp, error %u", GetLastError()); return 0; }
-  memset(share, 0, sizeof *share);
-  share->helper = HUD_HELPER;
-  __atomic_store_n(&share->magic, HUD_MAGIC, __ATOMIC_RELEASE);
+  if (!there) { LOGE("[hud] the helper cannot be put into \\Temp, error %u", GetLastError()); goto fail; }
+  if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) goto fail;
+  memset(s, 0, sizeof *s);
+  s->helper = HUD_HELPER;
+  __atomic_store_n(&s->magic, HUD_MAGIC, __ATOMIC_RELEASE);
   HANDLE process = open(0x1F0FFF /* PROCESS_ALL_ACCESS */, 0, id);
-  if (!process) { LOGE("[hud] DIMManager cannot be opened, error %u", GetLastError()); return 0; }
+  if (!process) { LOGE("[hud] DIMManager cannot be opened, error %u", GetLastError()); goto fail; }
   LOG("[hud] DIMManager (%x) is asked to load the helper", id);
   mark(1);
   HANDLE module = load(process, to);
   DWORD e = GetLastError();
   CloseHandle(process);
-  if (!module) { LOGE("[hud] DIMManager does not load it, error %u", e); mark(0); return 0; }
+  if (!module) { LOGE("[hud] DIMManager does not load it, error %u", e); mark(0); goto fail; }
+  share_map = map;
+  __atomic_store_n(&share, s, __ATOMIC_RELEASE);
   return 1;
+fail:
+  UnmapViewOfFile(s);
+  CloseHandle(map);
+  return 0;
 }
 
 static void leave(int badly)                           /* badly: not again before the setting is chosen anew */
 {
   static hud_turn none;
-  if (share) tell(&none);
+  if (badly) __atomic_store_n(&bad_exit, 1, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&share, __ATOMIC_ACQUIRE)) tell(&none);
   mark(badly);
-  if (badly) hold = 1;
+  if (badly) __atomic_store_n(&hold, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
 }
 
@@ -236,49 +265,84 @@ static DWORD hud_thread(void *unused)
   static const char *const whys[] = { "?", "that is another DIMManager than the two that were read", "its code is not what was read", "the car's libraries are not all there", "a fault could not be caught", "its objects are not as they were read", "its events do not come through" };
   static ui_state u;
   static hud_turn t;
-  int kind = -1, loaded = 0;
+  int kind = -1, loaded = 0, mark_cleared = 0;
   u32 before = 0, beat = 0, still = 0, since = 0, shown = 0, good = 0;
   (void)unused;
   for (u32 i = 0; ; i++, Sleep(200)) {
     session_ui(&u);
     if (!loaded) {
+      if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) { __atomic_store_n(&state, 2, __ATOMIC_RELEASE); return 0; }
       if (!g_set.hud_guidance || u.stage != AA_RUNNING || !u.guiding || i % 10) continue;
       int k = fitted();
       if (k != kind) { kind = k; LOG("[hud] the car says head-up display %d%s", k, k == 2 || k == 4 || k == 5 ? "" : ": it has none, and nothing is touched"); }
       if (k != 2 && k != 4 && k != 5) continue;
-      if (!load_it()) { leave(0); return 0; }
-      loaded = 1; since = GetTickCount(); beat = share->beat;
+      if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) { __atomic_store_n(&state, 2, __ATOMIC_RELEASE); return 0; }
+      if (!load_it()) {
+        if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+        else leave(0);
+        return 0;
+      }
+      loaded = 1; since = GetTickCount(); beat = __atomic_load_n(&share->beat, __ATOMIC_ACQUIRE);
     }
+    hud_share *sh = __atomic_load_n(&share, __ATOMIC_ACQUIRE);
     turn_of(&t, &u);
     tell(&t);
-    u32 s = share->state, now = GetTickCount();
+    u32 s = __atomic_load_n(&sh->state, __ATOMIC_ACQUIRE), now = GetTickCount();
     if (s != before) {
       before = s;
       if (s == HUD_READY) LOG("[hud] the helper works, on DIMManager's own thread");
     }
-    if (s == HUD_REFUSED) { LOG("[hud] the helper leaves it alone: %s", whys[share->why < sizeof whys / sizeof *whys ? share->why : 0]); leave(0); return 0; }
-    if (s == HUD_FAULT) { LOGE("[hud] a fault in the helper, caught: %x at %x. It does nothing more", share->fault, share->fault_at); leave(1); return 0; }
-    if (share->beat != beat) { beat = share->beat; still = 0; }
+    if (s == HUD_REFUSED) {
+      u32 why = __atomic_load_n(&sh->why, __ATOMIC_RELAXED);
+      LOG("[hud] the helper leaves it alone: %s", whys[why < sizeof whys / sizeof *whys ? why : 0]);
+      leave(0);
+      return 0;
+    }
+    if (s == HUD_FAULT) {
+      u32 fault = __atomic_load_n(&sh->fault, __ATOMIC_ACQUIRE);
+      u32 fault_at = __atomic_load_n(&sh->fault_at, __ATOMIC_RELAXED);
+      LOGE("[hud] a fault in the helper, caught: %x at %x. It does nothing more", fault, fault_at);
+      leave(1);
+      return 0;
+    }
+    u32 b = __atomic_load_n(&sh->beat, __ATOMIC_ACQUIRE);
+    if (b != beat) { beat = b; still = 0; }
     else if (++still >= 50) { LOGE("[hud] nothing is heard of the helper for 10 s: DIMManager has ended or hangs"); leave(1); return 0; }
     if (s < HUD_READY && now - since > 30000) { LOG("[hud] DIMManager was not ready for it in 30 s"); leave(0); return 0; }
-    if (share->shown != shown) { shown = share->shown; LOG("[hud] on the displays: %s (kind %u, driver display %u, %u signs drawn)", shown == 2 ? "the turn with its arrow" : shown ? "the turn in words" : "nothing of ours", share->hud, share->dim, share->pictures); }
-    if (shown && !good) good = now | 1;
-    if (good > 1 && now - good > 5000) { good = 1; mark(0); }      /* it has been there for a while, and all goes on */
+    u32 shn = __atomic_load_n(&sh->shown, __ATOMIC_ACQUIRE);
+    if (shn != shown) { shown = shn; LOG("[hud] on the displays: %s (kind %u, driver display %u, %u signs drawn)", shown == 2 ? "the turn with its arrow" : shown ? "the turn in words" : "nothing of ours", sh->hud, sh->dim, sh->pictures); }
+    if (shown && !good && !mark_cleared) good = now ? now : 1;
+    if (good && !mark_cleared && now - good > 5000) { mark_cleared = 1; mark(0); }      /* it has been there for a while, and all goes on */
   }
 }
 
 void hud_start(void)                                   /* only if the setting asks for it */
 {
   int none = 0;
-  if (!g_set.hud_guidance || hold) return;
+  if (!g_set.hud_guidance || __atomic_load_n(&hold, __ATOMIC_ACQUIRE)) return;
   if (!__atomic_compare_exchange_n(&state, &none, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   if (!thread_start("head-up display", hud_thread, 0, 0, 252)) __atomic_store_n(&state, 0, __ATOMIC_RELEASE);
 }
 
 void hud_end(void)                                     /* the app closes: what is shown is taken away. Without this the helper does it by itself after three seconds */
 {
-  if (!share || share->magic != HUD_MAGIC || __atomic_load_n(&state, __ATOMIC_ACQUIRE) != 1) return;
-  closing = 1;                                         /* the thread tells the helper with its next round */
-  for (int i = 0; i < 6 && share->shown; i++) Sleep(100);
-  if (share->state == HUD_READY) mark(0);              /* closed in the first seconds: that is no crash */
+  __atomic_store_n(&closing, 1, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 1) return;
+  hud_share *s0 = __atomic_load_n(&share, __ATOMIC_ACQUIRE);
+  u32 b0 = s0 && __atomic_load_n(&s0->magic, __ATOMIC_ACQUIRE) == HUD_MAGIC ? __atomic_load_n(&s0->beat, __ATOMIC_ACQUIRE) : 0;
+  for (int i = 0; i < 10 && __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 1 && !__atomic_load_n(&bad_exit, __ATOMIC_ACQUIRE); i++) {
+    hud_share *s = __atomic_load_n(&share, __ATOMIC_ACQUIRE);
+    if (s && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == HUD_MAGIC &&
+        !__atomic_load_n(&s->shown, __ATOMIC_ACQUIRE) &&
+        b0 && __atomic_load_n(&s->beat, __ATOMIC_ACQUIRE) != b0) break;
+    Sleep(100);
+  }
+  hud_share *s = __atomic_load_n(&share, __ATOMIC_ACQUIRE);
+  if (s && __atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == HUD_MAGIC &&
+      !__atomic_load_n(&bad_exit, __ATOMIC_ACQUIRE) &&
+      b0 && __atomic_load_n(&s->beat, __ATOMIC_ACQUIRE) != b0 &&
+      __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == HUD_READY &&
+      !__atomic_load_n(&s->fault, __ATOMIC_ACQUIRE) &&
+      !__atomic_load_n(&s->shown, __ATOMIC_ACQUIRE))
+    mark(0);                                           /* closed in the first seconds: that is no crash */
 }
