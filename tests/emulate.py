@@ -209,6 +209,7 @@ sub_rows = []                                        # every glTexSubImage2D: th
 layout = (0, 0, 0, 0, 0, 0, 0)
 resume, clock_ahead = 0x32F300, 0                      # by the car or not is the lowest byte, as seen in a car; how far the clock has run ahead of the ticks, in s
 mutexes = {}
+thread_hs = {}
 missing = set()                                        # functions that a GetProcAddress does not find
 gl_calls = {}
 
@@ -397,6 +398,9 @@ def on_call(_uc, at, _size, _):
     elif n == "WaitForSingleObject":
         e, ms = arg(0), arg(1)
         if e in mutexes: assert mutexes[e] is None, "a mutex is held while its thread sleeps"; mutexes[e] = current; uc.reg_write(R[0], 0); return
+        if e in thread_hs:
+            done = lambda: thread_hs[e] is not None and thread_hs[e] not in threads
+            return pause("Wait", NEVER if ms == 0xFFFFFFFF else now + ms, done, lambda: 0 if done() else 258)
 
         def end():
             if events[e]: events[e] = False; return 0
@@ -489,7 +493,7 @@ def on_call(_uc, at, _size, _):
     elif n == "CreateThread":
         t = Thread(arg(2), (arg(3),), "thread %d" % len(threads), arg(1)) if False else None
         thumb_threads.extend([hex(arg(2))] if arg(2) & 3 else [])
-        born.append((arg(2), arg(3), arg(1), current)); w32(arg(5), 0x500 + len(born)); r = handle(None); born[-1] += (r,)
+        born.append((arg(2), arg(3), arg(1), current)); w32(arg(5), 0x500 + len(born)); r = handle(None); thread_hs[r] = None; born[-1] += (r,)
     elif n == "CeSetThreadPriority": r = 1
     elif n == "CeGetIdleTimeEx": r = int(arg(0) <= 2); w32(arg(1), int(now * (.6 if arg(0) == 1 else .25))) if r else None
     elif n == "AddVectoredExceptionHandler": Car.crash = arg(1); r = 1
@@ -948,7 +952,7 @@ def advance(ms):
         while pending: threads.append(Thread(*pending.pop(0), "callback"))
         while born:
             fn, a, reserve, by, h = born.pop(0)
-            t = Thread(fn, (a,), "thread %d" % (100 + len(all_threads)), reserve); threads.append(t); all_threads.append(t)
+            t = Thread(fn, (a,), "thread %d" % (100 + len(all_threads)), reserve); thread_hs[h] = t; threads.append(t); all_threads.append(t)
         usb_time()
         if Usb.back_at and now >= Usb.back_at: Usb.back_at = 0; attach(); Usb.phone = Usb.phone if Usb.phone.stage == "greeting" else new_phone()
         for x in [x for x in wave_done if x[0] <= now]: wave_done.remove(x); w32(x[1] + 16, u32(x[1] + 16) | 1)

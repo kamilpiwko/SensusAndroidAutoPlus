@@ -431,7 +431,12 @@ static int play_on(int music)
     memset(&header[i], 0, sizeof header[i]);
     header[i].data = (char *)samples[i];
     header[i].length = FRAMES * 4;
-    if ((e = w_prepare(out, &header[i], sizeof header[i]))) { LOGE("[sound] waveOutPrepareHeader: %d", e); w_close(out); return 0; }
+    if ((e = w_prepare(out, &header[i], sizeof header[i]))) {
+      LOGE("[sound] waveOutPrepareHeader: %d", e);
+      if (w_unprepare) for (int j = 0; j < i; j++) w_unprepare(out, &header[j], sizeof header[j]);
+      w_close(out);
+      return 0;
+    }
     header[i].flags |= DONE;
   }
   if (music && mute) {
@@ -446,7 +451,7 @@ static int play_on(int music)
     if (written > BUFFERS && (*flags & DONE)) { int all = 1; for (int j = 0; j < BUFFERS; j++) all &= (int)(*(volatile DWORD *)&header[j].flags & DONE); if (all) short_of++; }
     while (!(*flags & DONE)) {
       if (GetTickCount() - t > 3000) { LOGE("[sound] the output has stopped taking anything"); result = 0; goto done; }
-      if (music ? !sound_is_ours() : !info_is_ours()) break;
+      if (music ? !sound_is_ours() : !info_is_ours()) { if (wake) SetEvent(wake); goto done; }
       Sleep(3);
     }
     wishes();
@@ -542,6 +547,8 @@ static DWORD voice_device(void)                        /* the wave device called
   }
   return sound_device(3, "directions");
 }
+static volatile int voice_quiet, voice_stop;
+static HANDLE voice_th;
 static DWORD voice_thread(void *unused)
 {
   static short v_samples[V_BUFFERS][V_FRAMES];
@@ -552,17 +559,26 @@ static DWORD voice_thread(void *unused)
   (void)unused;
   for (;;) {
     int way = voice_way, on = __atomic_load_n(&ready, __ATOMIC_ACQUIRE) && guide_ready();
+    int v_stopping = __atomic_load_n(&voice_stop, __ATOMIC_ACQUIRE);
+    int v_quiet = __atomic_exchange_n(&voice_quiet, 0, __ATOMIC_ACQUIRE);
     u32 now = GetTickCount();
-    if (!on && way != V_OWN && way != V_WAITING) { if (way != V_MIX) voice_set(V_MIX); Sleep(200); continue; }
+    if ((!on || v_stopping) && way != V_OWN && way != V_WAITING) {
+      if (way != V_MIX) voice_set(V_MIX);
+      if (v_stopping) return 0;
+      Sleep(200);
+      continue;
+    }
     if (speaking()) talked = now;
-    if (way == V_MIX) { if (now - talked > 1500) voice_set(V_IDLE); Sleep(20); continue; }      /* that prompt is over: the next one is asked for again */
+    int q_pend = v_quiet || __atomic_load_n(&quiet, __ATOMIC_ACQUIRE);
+    if (way == V_MIX) { if (!q_pend && now - talked > 1500) voice_set(V_IDLE); Sleep(20); continue; }      /* that prompt is over: the next one is asked for again */
     if (way == V_IDLE) {
-      if (now != talked) { Sleep(10); continue; }
+      if (q_pend || now != talked) { Sleep(10); continue; }
       if (__atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !guide_ask()) { voice_set(V_MIX); continue; }
       asked = now; voice_set(V_WAITING);
       continue;
     }
     if (way == V_WAITING) {
+      if (v_stopping || v_quiet) { guide_give_back(); voice_set(V_MIX); if (v_stopping) return 0; continue; }
       int r = __atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) ? 2 : guide_reply(), e = -1;
       if (r == 1) {
         wave_format f = { 1, 1, 16000, 32000, 2, 16, 0 };
@@ -570,7 +586,11 @@ static DWORD voice_thread(void *unused)
         for (int i = 0; i < V_BUFFERS && !e; i++) {
           memset(&v_header[i], 0, sizeof v_header[i]);
           v_header[i].data = (char *)v_samples[i]; v_header[i].length = V_FRAMES * 2;
-          if ((e = w_prepare(out, &v_header[i], sizeof v_header[i]))) { w_close(out); break; }
+          if ((e = w_prepare(out, &v_header[i], sizeof v_header[i]))) {
+            if (w_unprepare) for (int j = 0; j < i; j++) w_unprepare(out, &v_header[j], sizeof v_header[j]);
+            w_close(out);
+            break;
+          }
           v_header[i].flags |= DONE;
         }
         if (!e) { if (prompts++ < 200) LOG("[sound] the car's source for directions is ours after %u ms: speech is played there, with the car's volume for it", now - asked); played = 0; voice_set(V_OWN); continue; }
@@ -583,7 +603,7 @@ static DWORD voice_thread(void *unused)
       continue;
     }
     /* V_OWN */
-    int all = 1, k = -1, any = 0, stop = __atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !__atomic_load_n(&ready, __ATOMIC_ACQUIRE);
+    int all = 1, k = -1, any = 0, stop = v_stopping || v_quiet || __atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !__atomic_load_n(&ready, __ATOMIC_ACQUIRE);
     for (int i = 0; i < V_BUFFERS; i++) { if (*(volatile DWORD *)&v_header[i].flags & DONE) { if (k < 0) k = i; } else all = 0; }
     if (k >= 0 && !stop) {
       memset(mix, 0, sizeof mix);
@@ -601,6 +621,7 @@ static DWORD voice_thread(void *unused)
       guide_give_back();
       LOGD("[sound] %u ms of speech were played on the car's source for directions", played);
       voice_set(stop ? V_MIX : V_IDLE);
+      if (v_stopping) return 0;
       continue;
     }
     Sleep(any ? 2 : 8);
@@ -608,11 +629,21 @@ static DWORD voice_thread(void *unused)
 }
 
 void sound_focus(int w) { __atomic_store_n(&wish, w, __ATOMIC_RELAXED); __atomic_store_n(&wish_new, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
-void sound_quiet(void) { __atomic_fetch_add(&aac_epoch, 1, __ATOMIC_RELEASE); __atomic_store_n(&quiet, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
+void sound_quiet(void) { __atomic_fetch_add(&aac_epoch, 1, __ATOMIC_RELEASE); __atomic_store_n(&quiet, 1, __ATOMIC_RELEASE); __atomic_store_n(&voice_quiet, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
+void sound_end(void)
+{
+  __atomic_store_n(&voice_stop, 1, __ATOMIC_RELEASE);
+  sound_quiet();
+  if (voice_th) {
+    if (WaitForSingleObject(voice_th, 1000) == WAIT_TIMEOUT) LOGE("[sound] voice thread did not stop in 1 s");
+    CloseHandle(voice_th);
+    voice_th = 0;
+  }
+}
 void sound_start(void)
 {
   lock_init(&lk); lock_init(&aac_lk); lock_init(&qvi_lk); lock_init(&voice_lk);
   wake = CreateEventW(0, 0, 0, 0);
   thread_start("sound", sound_thread, 0, 0, 235);
-  thread_start("voice", voice_thread, 0, 0, 235);
+  voice_th = thread_start("voice", voice_thread, 0, 0, 235);
 }

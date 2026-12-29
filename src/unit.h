@@ -206,6 +206,7 @@ void sound_way(int wireless);                          /* how much is kept in ha
 void sound_stream(int stream, int on);
 void sound_focus(int wish);                            /* the phone's: AA_EV_AUDIO_FOCUS */
 void sound_quiet(void);                                /* the session is over */
+void sound_end(void);                                  /* the app closes: stop voice_thread before guide_end */
 extern volatile int sound_ours;
 void sound_mic(int on);                                /* the phone listens, or no longer */
 void mic_start(void);

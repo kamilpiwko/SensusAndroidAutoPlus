@@ -201,7 +201,7 @@ public:
     case 31: session_map_pinch(v > 0); return;         /* the test with live_map_touch */
     case 24: g_set.turn_pictures = v != 0; break;      /* roundabouts with the navigation app's own picture; at the next connection */
     case 23: if (v < 50 || v > 300) return; g_set.voice_volume = v; break;      /* at once: the next sample is that loud */
-    case 22: g_set.guidance_source = v != 0; guide_dare(); guide_start(); break;      /* speech on the car's own source for directions; chosen anew, a try that ended badly is forgotten */
+    case 22: g_set.guidance_source = v != 0; if (v) { guide_dare(); guide_start(); } break;      /* speech on the car's own source for directions; chosen anew, a try that ended badly is forgotten */
     case 18: if (v < 0 || v > 3) return; g_set.live_area = v; g_set.live_edge_x = g_set.live_edge_top = g_set.live_edge_y = -1; break;      /* how much of the live map the driver display's theme leaves free; exact numbers from the file give way to it; at the next connection */      /* pictures the phone sends ahead over a cable; it takes hold at the next connection */
     case 15: if (v < 60 || v > 400) return; g_set.dpi = v; break;
     case 13: if (pages != (v != 0)) { pages = v != 0; LOG("[view] %s", pages ? "the pages, with the phone's picture put away" : "back to the phone's picture"); set("pages", pages); show(); } return;

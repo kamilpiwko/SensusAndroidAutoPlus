@@ -846,6 +846,7 @@ static void on_message(aa *s, int ch, int control, const u8 *p, u32 n)
 
 /* ---- coming in ---- */
 #define MESSAGE_MOST (8u * 1024 * 1024)
+#define COLLECT_PREALLOC (128u * 1024)
 static void discard(void *ctx, const u8 *p, u32 n) { (void)ctx; (void)p; (void)n; }
 
 static void collect(void *ctx, const u8 *p, u32 n)
@@ -860,9 +861,13 @@ static void collect(void *ctx, const u8 *p, u32 n)
   if (!n) return;
   u32 need = c->n + n;
   if (need > c->cap) {
-    u32 said = c->total > 1024 * 1024 ? 1024 * 1024 : c->total;      /* what the phone says the message will be is believed up to this; beyond it, room is made as the bytes come */
+    u32 said = c->total > COLLECT_PREALLOC ? COLLECT_PREALLOC : c->total;      /* what the phone says the message will be is believed up to this; beyond it, room is made as the bytes come */
     u32 cap = need > said ? need : said;
-    cap = cap < 32768 ? 32768 : cap + cap / 4;
+    if (cap < 32768) cap = 32768;
+    else if (cap == said && cap > need) { /* keep pre-alloc cap exact */ }
+    else if (cap > c->cap * 2) cap = cap <= MESSAGE_MOST - cap / 4 ? cap + cap / 4 : MESSAGE_MOST;
+    else cap = c->cap <= MESSAGE_MOST / 2 ? c->cap * 2 : MESSAGE_MOST;
+    if (cap < need) cap = need;
     u8 *b = s->alloc(cap);
     if (!b) { set_stage(s, AA_FAILED, "a message is too large, or there is no memory for it"); return; }
     if (c->n) memcpy(b, c->b, c->n);
@@ -971,7 +976,10 @@ void aa_start(aa *s, const aa_config *c)
   s->map_on = 1; s->map_set = 0; s->map_told = -1;
   s->below = s->below_told = 0; s->layout_at = 0; s->theme_at = s->sent_at = s->video_at = 0;
   s->video_started = -1; s->mic_open = 0; s->want_driving = s->want_night = s->want_location = s->placed = 0; s->location = c->location; s->focus_wanted = 0; s->mic_window = 2; s->lanes[0] = 0; s->exit = s->exit_angle = 0;
-  for (int i = 0; i < CHANNELS; i++) { s->ch[i].n = 0; s->ch[i].open = s->ch[i].busy = 0; s->session[i] = 0; s->told[i] = 0; }
+  for (int i = 0; i < CHANNELS; i++) {
+    if (s->ch[i].b && s->ch[i].cap > COLLECT_PREALLOC) { s->release(s->ch[i].b); s->ch[i].b = 0; s->ch[i].cap = 0; }
+    s->ch[i].n = 0; s->ch[i].open = s->ch[i].busy = 0; s->session[i] = 0; s->told[i] = 0;
+  }
   memset(&s->n, 0, sizeof s->n); memset(&s->before, 0, sizeof s->before);
   s->started = s->heard = s->summed = s->stage_at = s->input_ms = now;
   s->input_now = now; s->input_us = 0;
