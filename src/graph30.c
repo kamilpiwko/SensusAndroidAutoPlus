@@ -68,9 +68,10 @@ static volatile u32 cover_at;
 static u32 back_at;
 static int vain[2];                                    /* how often in a row a word of 0, of 1, was not followed by anything on the display */
 static volatile unsigned joins;
-unsigned graph30_joins(void) { return joins; }
+unsigned graph30_joins(void) { return __atomic_load_n(&joins, __ATOMIC_ACQUIRE); }
 static volatile int inside;                            /* the decoder is giving us a picture */
 static volatile int away;                              /* the filters are let go for as long as the car has the screen, see part */
+static volatile int leaked;                            /* down() gave up while a picture was still inside: LEFT_OPEN stays */
 static int cures;                                      /* so often because they refused, without a picture since */
 static u32 cured_at;
 static u32 shows, asks, up_at, up_fed, key_since, key_asked, key_asks;
@@ -82,10 +83,10 @@ static void fail(const char *t, hr r)
   if (state == G30_FAILED) return;
   if (r) fmt(why, sizeof why, "%s (%x)", t, (unsigned)r); else fmt(why, sizeof why, "%s", t);
   LOGE("[graph] %s", why);
-  FENCE(); state = G30_FAILED; gate = 0;
+  FENCE(); state = G30_FAILED; __atomic_store_n(&gate, 0, __ATOMIC_RELEASE);
 }
-static void enter(void) { u32 t = GetTickCount(); busy = t ? t : 1; }
-static void leave(void) { busy = 0; }
+static void enter(void) { u32 t = GetTickCount(); __atomic_store_n(&busy, t ? t : 1, __ATOMIC_RELEASE); }
+static void leave(void) { __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); }
 int graph30_state(void)
 {
   int s = state;
@@ -95,7 +96,7 @@ int graph30_state(void)
 }
 const char *graph30_error(void) { return graph30_state() == G30_HUNG ? "one of the unit's filters does not answer" : why; }
 unsigned graph30_shown(void) { return I.drawn; }
-int graph30_idle(void) { return !gate && !busy && (started || away); }     /* away: there are none that could do harm */
+int graph30_idle(void) { return !__atomic_load_n(&gate, __ATOMIC_ACQUIRE) && !__atomic_load_n(&busy, __ATOMIC_ACQUIRE) && (__atomic_load_n(&started, __ATOMIC_ACQUIRE) || __atomic_load_n(&away, __ATOMIC_ACQUIRE)); }     /* away: there are none that could do harm */
 int graph30_rows(void) { return rows; }
 static int ready(void)
 {
@@ -677,16 +678,18 @@ static int begin(void)
   TRY("the renderer does not run", M(G.ren, 6, u32, u32, u32)(G.ren, 0, 0, 0));
   return 1;
 }
-static void down(void)                                 /* the renderer first: it lets go of a decoder that waits in it */
+static int down(void)                                  /* the renderer first: it lets go of a decoder that waits in it */
 {
-  gate = 0;
+  if (__atomic_load_n(&leaked, __ATOMIC_ACQUIRE)) return 0;
+  __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); FENCE();
   if (G.ren) M(G.ren, 4)(G.ren);
   if (G.dec) M(G.dec, 4)(G.dec);
-  for (int i = 0; inside && i < 100; i++) Sleep(5);
-  if (inside) {                                        /* never seen. What it is using is not given back then */
+  for (int i = 0; __atomic_load_n(&inside, __ATOMIC_ACQUIRE) && i < 100; i++) Sleep(5);
+  if (__atomic_load_n(&inside, __ATOMIC_ACQUIRE)) {    /* never seen. What it is using is not given back then */
     fail("a picture is still on its way through the renderer", 0);
+    __atomic_store_n(&leaked, 1, __ATOMIC_RELEASE);
     G.ren = G.rin = 0; mid.to_mem = 0; G.dll[1] = 0;
-    return;
+    return 0;
   }
   if (G.graph) { if (G.rin) M(G.graph, 9, void *)(G.graph, G.rin); if (G.dout) M(G.graph, 9, void *)(G.graph, G.dout); if (G.din) M(G.graph, 9, void *)(G.graph, G.din); }
   let_go(&src.peer);
@@ -696,6 +699,7 @@ static void down(void)                                 /* the renderer first: it
   if (G.com) co_end();
   G.com = 0;
   for (int i = 0; i < 2; i++) { if (G.dll[i]) FreeLibrary(G.dll[i]); G.dll[i] = 0; }
+  return !__atomic_load_n(&inside, __ATOMIC_ACQUIRE) && !G.dec;
 }
 
 /* ---- on the screen and off it ---- */
@@ -703,7 +707,7 @@ static int hide(void)                                  /* any thread. The gate f
 {
   frame *old = 0;
   int was = gate || lit || on;                         /* what waits for its place is kept: the phone is often faster than the window */
-  gate = 0; lit = 0; FENCE();
+  __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); lit = 0; FENCE();
   if (state == G30_PICTURE) state = G30_READY;
   if (on) {
     int mine = take(pm, 150);                          /* a thread that is stuck in show is not waited for */
@@ -772,9 +776,11 @@ static int still_covered(int no, int m)                /* graph thread, ten time
 static void part(void)                                 /* graph thread, only with the picture off the screen */
 {
   if (away || on) return;
-  enter(); down(); leave();
-  if (!inside) pace_say();
-  started = 0; away = 1;
+  enter(); int clean = down(); leave();
+  __atomic_store_n(&started, 0, __ATOMIC_RELEASE);
+  if (!clean) return;
+  pace_say();
+  __atomic_store_n(&away, 1, __ATOMIC_RELEASE);
   note(GONE);
   LOG("[graph] the filters are let go while %s", nowhere ? "the picture has no place" : "the car has the screen");
 }
@@ -782,9 +788,10 @@ static int join(void)                                  /* graph thread. 0: they 
 {
   u32 t = GetTickCount();
   if (!away) return 1;
-  away = 0;
+  __atomic_store_n(&away, 0, __ATOMIC_RELEASE);
+  FENCE();
+  ADD(joins, 1);
   video_mark();                                        /* on the disk first: should this end the unit, the next start leaves the decoder alone */
-  joins++;
   note(JOINED);
   enter();
   int ok = build();
@@ -839,7 +846,7 @@ static void guard(void)
   if (!join()) return;
   if (quit || state == G30_FAILED || !want_w || covered || need_key) return;     /* that took a while: R may have been chosen again */
   if (shows && plane_mode() != m) { mode = m; aside = 1; part(); return; }
-  gate = 1; FENCE();
+  __atomic_store_n(&gate, 1, __ATOMIC_RELEASE); FENCE();
   show(m);
   if (!want_w || covered) hide();                      /* said while it came up */
 }
@@ -875,7 +882,7 @@ static DWORD run(void *unused)
   while (!quit && state != G30_FAILED) {
     guard();
     if (!gate || !lit) { fresh = 1; WaitForSingleObject(qev, 100); continue; }
-    if (!started) { pace_anew(); enter(); int k = begin(); leave(); if (!k) break; started = 1; LOG("[graph] the filters run"); continue; }
+    if (!started) { pace_anew(); enter(); int k = begin(); leave(); if (!k) break; __atomic_store_n(&started, 1, __ATOMIC_RELEASE); LOG("[graph] the filters run"); continue; }
     if (!take(qm, 1000)) continue;
     if ((x = head)) { head = x->next; if (!head) tail = 0; count--; whole -= !x->more; bytes -= x->n; x->next = 0; }
     ReleaseMutex(qm);
@@ -898,9 +905,9 @@ static DWORD run(void *unused)
     LOG("[graph] the display is in mode %d at the end: what was left of the picture %s", m, left_up ? "stays, the camera has it" : "is taken away");
     ReleaseMutex(pm);
   }
-  enter(); down(); leave();
-  if (!inside) pace_say();
-  if (!on) note(GONE);
+  enter(); int clean = down(); leave();
+  if (clean) pace_say();
+  if (!on && clean) note(GONE);
   LOG("[graph] the filters are let go: %u pictures went in, %u came out, %u were taken by the renderer; %u whole ones, %u unreadable, queue full %u times, %u in parts",
       I.fed, I.decoded, I.drawn, I.key, I.odd, I.overflow, I.pieces);
   SetEvent(gone);
@@ -931,6 +938,7 @@ int graph30_open(int w, int h, int from, int wide, int pw, int ph)
   m = plane_mode();
   LOG("[graph] %dx%d, columns %d to %d, for a place of %dx%d; the display's mode is %d", w, h, from, from + wide, pw, ph, m);
   if (m == PLANE_MODE || m == FILM_MODE) { ReleaseMutex(cm); LOG("[graph] so the car itself has a picture up: its decoder is left alone"); return -1; }
+  if (__atomic_load_n(&leaked, __ATOMIC_ACQUIRE)) { ReleaseMutex(cm); if (!(told & 1)) LOGE("[graph] a picture is still stuck inside the renderer: the decoder is left alone until the unit has restarted"); told |= 1; return -1; }
   if (ihu_file_exists(LEFT_OPEN)) { ReleaseMutex(cm); if (!(told & 1)) LOGE("[graph] a program has ended with the decoder open: it is left alone until the unit has restarted"); told |= 1; return -1; }
   if (!own_events && events_there()) { ReleaseMutex(cm); if (!(told & 2)) LOGE("[graph] the decoder's events are there and the car shows no picture: its decoder is at work, or has left them behind. It is left alone while they are there"); told |= 2; return -1; }
   told &= ~2;
@@ -944,7 +952,7 @@ int graph30_open(int w, int h, int from, int wide, int pw, int ph)
   g = gcd(P.dw * h, P.dh * wide); P.ax = P.dw * h / g; P.ay = P.dh * wide / g;
   memset(&I, 0, sizeof I); I.sw = cfg_w; I.sh = cfg_h;
   tables();
-  gate = lit = quit = started = 0; busy = 0; away = cures = 0; aside = 0; waits = -2; key_since = key_asked = key_asks = 0;
+  __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); lit = quit = 0; __atomic_store_n(&started, 0, __ATOMIC_RELEASE); __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); __atomic_store_n(&away, 0, __ATOMIC_RELEASE); cures = 0; aside = 0; waits = -2; key_since = key_asked = key_asks = 0;
   if (!take(qm, 100)) { fail("the queue is held", 0); ReleaseMutex(cm); return 0; }
   old = take_all(); need_key = 1;
   state = G30_OPENING; FENCE();
