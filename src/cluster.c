@@ -104,7 +104,12 @@ static const char *put(const cluster_picture *p, int x, int y, int w, int h)
   int turn = cluster_turn();
   if (!shared && ihu30() && w == CLUSTER_W && h == CLUSTER_H && x == (p->w - w) / 2 && y == (p->h - h) / 2 && plane_draw(p, turn)) { showing = 1; return 0; }
   if (plane_stopped()) return "the app closes";
-  if (!shared) { shared = 1; plane_close(); LOG("[cluster] the map shares the car's own two buffers: its navigation may come in between"); }
+  if (!shared) {
+    plane_close();
+    if (plane_busy()) return "the driver display could not be given back";
+    shared = 1;
+    LOG("[cluster] the map shares the car's own two buffers: its navigation may come in between");
+  }
   if (!tried) { tried = 1; if (!clusterout_open()) return "the display cannot be had"; showing = 1; }
   return clusterout_draw(p, x, y, w, h) ? 0 : "it cannot be drawn";
 }

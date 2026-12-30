@@ -38,6 +38,7 @@ extern "C" int ihu_main(void)
   settings_load();
   video_check();
   plane_check();
+  clusterout_check();
   log_run();
 
   wsprintfW(qdir, L"%sqml", dir);

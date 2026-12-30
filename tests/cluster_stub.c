@@ -16,5 +16,6 @@ void clusterdec_close(void) { CALL("test_dec_close")(); }
 int clusterout_open(void) { return CALL("test_out_open")(); }
 int clusterout_draw(const cluster_picture *p, int x, int y, int w, int h) { return p->w == 800 && p->h == 480 && CALL("test_out_draw")(x, y, w, h); }
 void clusterout_close(void) { CALL("test_out_close")(); }
+void clusterout_check(void) { }
 void clusterout_dare(void) { }
 int clusterout_held(void) { return 0; }

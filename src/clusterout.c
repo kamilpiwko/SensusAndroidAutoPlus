@@ -51,8 +51,8 @@ static struct { u32 n, paint, paint_most, flip, flip_most, others; } sum;     /*
 static u32 ours;                                       /* the buffer we showed last */
 
 /* ---- care ---- */
-static volatile int hold;
-static int marked, checked, proven;                   /* proven: it has worked in this run */
+static volatile int hold, checked;
+static int marked, proven;                             /* proven: it has worked in this run */
 static void marker(wchar_t *w) { wsprintfW(w, L"%sdisplay.try", g_data); }
 static void mark(int on)
 {
@@ -72,15 +72,22 @@ static void mark(int on)
 void clusterout_check(void)
 {
   wchar_t w[320];
-  if (checked) return;
-  checked = 1;
+  int expected = 0;
+  if (__atomic_load_n(&checked, __ATOMIC_ACQUIRE) == 2) return;
+  if (!__atomic_compare_exchange_n(&checked, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    while (__atomic_load_n(&checked, __ATOMIC_ACQUIRE) != 2) Sleep(1);
+    return;
+  }
   marker(w);
-  if (!ihu_file_exists(w)) return;
-  hold = marked = 1;
-  LOGE("[surface] the last run ended while the driver display was new to it: the display is left alone until the user asks for it again");
+  if (ihu_file_exists(w)) {
+    marked = 1;
+    __atomic_store_n(&hold, 1, __ATOMIC_RELEASE);
+    LOGE("[surface] the last run ended while the driver display was new to it: the display is left alone until the user asks for it again");
+  }
+  __atomic_store_n(&checked, 2, __ATOMIC_RELEASE);
 }
-void clusterout_dare(void) { clusterout_check(); if (hold) LOG("[surface] the user wants the driver display all the same"); hold = 0; }
-int clusterout_held(void) { clusterout_check(); return hold; }
+void clusterout_dare(void) { clusterout_check(); if (__atomic_exchange_n(&hold, 0, __ATOMIC_ACQ_REL)) LOG("[surface] the user wants the driver display all the same"); }
+int clusterout_held(void) { clusterout_check(); return __atomic_load_n(&hold, __ATOMIC_ACQUIRE); }
 
 /* ---- the unit's library ---- */
 static int look_up(void)
@@ -155,7 +162,7 @@ static int refuse(const char *why, int a, int b)
   int touched = shown;
   LOGE("[surface] %s (%x, %x): the driver display is left as the car has it", why, a, b);
   give_back();
-  if (!touched && !hold) mark(0);                      /* it said no in good order and nothing was shown: nothing to be careful about */
+  if (!touched && !__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) mark(0);                      /* it said no in good order and nothing was shown: nothing to be careful about */
   state = -1;
   log_flush();
   return 0;
@@ -165,7 +172,7 @@ int clusterout_open(void)
 {
   clusterout_check();
   if (state) return state > 0;
-  if (hold) return 0;
+  if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) return 0;
   if (!look_up()) { state = -1; LOGE("[surface] this unit has no driver display that a program can draw on"); return 0; }
   LOG("[surface] the driver display is asked for");
   if (!proven) mark(1);

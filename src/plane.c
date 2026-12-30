@@ -34,6 +34,7 @@ enum { OBJECT = 0x400, TAKEN_MOST = 10, TAKEN_SPAN = 60000, REST = 20 };   /* so
 typedef struct { u32 body[OBJECT / 4], guard[4]; } object;
 typedef struct { void *base, *first; u32 first_protect, size, state, protect, type; } region;     /* MEMORY_BASIC_INFORMATION */
 typedef struct { int w, h, zero; u32 shown, back, more; } surface;
+typedef struct { surface s; u32 extra[58], guard[4]; } surface_box;
 
 static struct {
   void (*make)(void *); void (*end)(void *);
@@ -50,7 +51,7 @@ static struct {
 
 static HANDLE driver;
 static u32 FIRST = 0x1B6, SECOND = 0x1B7;                /* the driver's numbers for the two addresses of plane 2 */
-static int no_order;                                   /* an IHU 3.0 whose ORDER does not say what a 3.2's does */
+static int no_order, order_seen;                       /* an IHU 3.0 whose ORDER does not say what a 3.2's does */
 static object window[2] __attribute__((aligned(64)));
 static int view_built[2], view_open[2];
 static void *piece[2];
@@ -68,7 +69,7 @@ static int next, uncovered;                            /* uncovered: the navigat
 static u32 frames, taken, slowest, last_at;
 static u32 taken_row, taken_at;                        /* how many times in a row, and when last */
 static volatile int hold;                              /* the last run ended while this was starting */
-static int marked;
+static int marked, surface_bad;
 static int looked_ok;                                  /* the unit's library has all that is needed */
 
 /* ---- as video.c does with the decoder: a mark on the disk while it starts, so that nothing fails again and again ---- */
@@ -99,12 +100,13 @@ void plane_check(void)
   wchar_t w[320];
   marker(w);
   if (!ihu_file_exists(w)) return;
-  hold = marked = 1;
+  marked = 1;
+  __atomic_store_n(&hold, 1, __ATOMIC_RELEASE);
   LOGE("[plane] the last run ended while the live map was starting: it is left alone until \"Live\" is chosen anew");
 }
-void plane_dare(void) { if (hold) { mark(0); hold = 0; } }      /* the mark first: held, the map's thread does not touch it */
+void plane_dare(void) { if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE)) { mark(0); __atomic_store_n(&hold, 0, __ATOMIC_RELEASE); } }      /* the mark first: held, the map's thread does not touch it */
 
-int plane_held(void) { return hold; }
+int plane_held(void) { return __atomic_load_n(&hold, __ATOMIC_ACQUIRE); }
 
 /* ---- the display's registers ---- */
 static int read_register(u32 number, u32 *value) { DWORD got = 0; return DeviceIoControl(driver, READ, &number, 4, value, 4, &got, 0) && got == 4; }
@@ -206,6 +208,8 @@ static int look_up(void)
 
 static void fresh(object *o) { memset(o, 0, sizeof *o); for (int i = 0; i < 4; i++) o->guard[i] = GUARD; }
 static int whole(const object *o) { for (int i = 0; i < 4; i++) if (o->guard[i] != GUARD) return 0; return 1; }
+static void fresh_surface(surface_box *b) { memset(b, 0, sizeof *b); for (int i = 0; i < 4; i++) b->guard[i] = GUARD; }
+static int whole_surface(const surface_box *b) { for (int i = 0; i < 4; i++) if (b->guard[i] != GUARD) return 0; return 1; }
 static int apart(u32 a, u32 b) { return a && b && !((a | b) & 15) && a <= 0xFFFFFFFFu - BYTES && b <= 0xFFFFFFFFu - BYTES && (a < b ? b - a : a - b) >= BYTES; }
 
 /* the addresses that the car's own programs draw to, from the memory they share, in the order of the two registers: swapped, the navigation
@@ -254,16 +258,16 @@ static int writable(const u8 *p)                       /* all of a buffer is the
 
 /* ---- what is left behind if the program dies ---- */
 static void own_file(wchar_t *w) { wsprintfW(w, L"%splane.own", g_data); }
-void plane_stop(void) { stop = 1; __sync_synchronize(); }
-int plane_stopped(void) { return stop; }
-int plane_busy(void) { return ours || changing; }
+void plane_stop(void) { __atomic_store_n(&stop, 1, __ATOMIC_SEQ_CST); }
+int plane_stopped(void) { return __atomic_load_n(&stop, __ATOMIC_ACQUIRE); }
+int plane_busy(void) { return __atomic_load_n(&changing, __ATOMIC_ACQUIRE) || __atomic_load_n(&ours, __ATOMIC_ACQUIRE); }
 void plane_crash(void)                                 /* from the crash handler, on any thread; the others go on meanwhile */
 {
   u32 a = 0, b = 0;
   plane_stop();
-  for (int i = 0; i < 50 && changing; i++) Sleep(2);   /* not for ever: the crash may be in there */
+  for (int i = 0; i < 50 && __atomic_load_n(&changing, __ATOMIC_ACQUIRE); i++) Sleep(2);   /* not for ever: the crash may be in there */
   __sync_synchronize();
-  if (!ours || !driver) return;
+  if (!__atomic_load_n(&ours, __ATOMIC_ACQUIRE) || !driver) return;
   u32 c0 = cars[0], c1 = cars[1];
   if (!apart(c0, c1)) return;
   int known = read_register(FIRST, &a) && read_register(SECOND, &b);
@@ -323,30 +327,34 @@ void plane_repair(void)                                /* at the start, once Qt 
 static void let_go(void)                               /* the car's addresses first, our memory after that. Refused: all stays, `ours` too, and plane_close or plane_forget tries again */
 {
   wchar_t w[320];
-  if (ours) {
+  if (__atomic_load_n(&ours, __ATOMIC_ACQUIRE)) {
     u32 a = 0, b = 0;
     int known = read_register(FIRST, &a) && read_register(SECOND, &b);
     if (!known || is_ours(a) || is_ours(b)) {          /* another's addresses are not touched */
       u32 na = 0, nb = 0;
       int fresh_cars = cars_own(&na, &nb, 0);
-      surface s;
-      memset(&s, 0, sizeof s);
-      if (uncovered) f.info(0, 1, &s);                 /* the navigation had nothing to show: no old map of its own comes back */
-      int own_buf = s.shown == (u32)(size_t)mem[0] || s.shown == (u32)(size_t)mem[1] || s.back == (u32)(size_t)mem[0] || s.back == (u32)(size_t)mem[1];
-      if (uncovered && !own_buf && s.w == W && s.h == H && writable((u8 *)(size_t)s.shown) && writable((u8 *)(size_t)s.back)) { memset((void *)(size_t)s.shown, 0, BYTES); memset((void *)(size_t)s.back, 0, BYTES); }
-      changing = 1;
-      __sync_synchronize();
+      surface_box sb;
+      fresh_surface(&sb);
+      int ok_info = 1;
+      if (uncovered) {
+        f.info(0, 1, &sb.s);                           /* the navigation had nothing to show: no old map of its own comes back */
+        ok_info = whole_surface(&sb);
+        if (!ok_info) { surface_bad = 1; LOGE("[plane] the surface info object is larger than expected"); }
+      }
+      int own_buf = sb.s.shown == (u32)(size_t)mem[0] || sb.s.shown == (u32)(size_t)mem[1] || sb.s.back == (u32)(size_t)mem[0] || sb.s.back == (u32)(size_t)mem[1];
+      if (uncovered && ok_info && !own_buf && sb.s.w == W && sb.s.h == H && writable((u8 *)(size_t)sb.s.shown) && writable((u8 *)(size_t)sb.s.back)) { memset((void *)(size_t)sb.s.shown, 0, BYTES); memset((void *)(size_t)sb.s.back, 0, BYTES); }
+      __atomic_store_n(&changing, 1, __ATOMIC_SEQ_CST);
       if (fresh_cars) { cars[0] = na; cars[1] = nb; }
       int ok = write_both(cars[0], cars[1]);
       __sync_synchronize();
-      changing = 0;
+      __atomic_store_n(&changing, 0, __ATOMIC_RELEASE);
       if (!ok) { LOGE("[plane] the car's addresses cannot be put back"); return; }
     }
     Sleep(3 * REST);                                   /* the display still reads the old one until its next picture */
     own_file(w);
     DeleteFileW(w);
     __sync_synchronize();
-    ours = 0;                                          /* last: map_end waits for it */
+    __atomic_store_n(&ours, 0, __ATOMIC_RELEASE);      /* last: map_end waits for it */
   } else { own_file(w); DeleteFileW(w); }              /* the note of a start that never put our memory on the display */
   for (int i = 1; i >= 0; i--) {
     if (view_open[i]) f.view_close(window[i].body);
@@ -374,9 +382,9 @@ static int other_display(void)
   int k = kind(setting) & 0xFF;
   if (!k && silent) { drop(setting); return 0; }
   if (!k) mark(0);                                     /* the app may be closed meanwhile: that is no crash */
-  for (int i = 0; !k && i < 300 && !stop; i++) { Sleep(10); k = kind(setting) & 0xFF; }      /* not known yet: the navigation asks for 3 s too, then takes it for 2 */
+  for (int i = 0; !k && i < 300 && !__atomic_load_n(&stop, __ATOMIC_ACQUIRE); i++) { Sleep(10); k = kind(setting) & 0xFF; }      /* not known yet: the navigation asks for 3 s too, then takes it for 2 */
   drop(setting);
-  if (stop) return 0;
+  if (__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) return 0;
   if (!k) silent = 1;
   mark(1);
   LOG("[plane] the unit says its driver display is of kind %d", k);
@@ -392,7 +400,7 @@ static int open_it(void)
   if (!look_up()) return 0;
   mark(1);
   if (!on_30() && other_display()) { LOGE("[plane] only the 12.3-inch driver display (kind 2) shows a map"); return 0; }
-  if (stop || !driver_open()) return 0;
+  if (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) || !driver_open()) return 0;
   if (!cars_own(&cars[0], &cars[1], 0)) return refuse("that is not the driver display's plane as we know it", cars[0], cars[1]);
   if (!find_registers(0, 0, cars[0], cars[1])) return refuse("the car's buffers are not found among the display's registers", cars[0], cars[1]);
   if (on_30() && read_register(FIRST, &a) && a == cars[1]) { cars[1] = cars[0]; cars[0] = a; }      /* asked by name, they come in any order */
@@ -400,10 +408,11 @@ static int open_it(void)
   if (!read_register(FIRST, &a) || !read_register(SECOND, &b) || a != cars[0] || b != cars[1]) return refuse("the display reads other addresses than the car's", a, b);
   LOG("[plane] the car's buffers are %x and %x", a, b);
   for (int i = 0; i < 2; i++) {
-    surface s;
+    surface_box sb;
     u32 at = 0;
-    memset(&s, 0, sizeof s);
-    piece[i] = f.reserve(W, H, &s);
+    fresh_surface(&sb);
+    piece[i] = f.reserve(W, H, &sb.s);
+    if (!whole_surface(&sb)) { surface_bad = 1; return refuse("the surface info object is larger than expected", (u32)i, 0); }
     if (!piece[i]) return refuse("no video memory for a buffer", (u32)i, 0);
     phys[i] = f.back(piece[i]);
     fresh(&window[i]);
@@ -519,8 +528,8 @@ static int give_up(const char *why, u32 a, u32 b)
 int plane_draw(const cluster_picture *p, int turn)     /* 0: it does not work, now and until plane_forget */
 {
   u32 a = 0, b = 0, order = 0, t = GetTickCount();
-  if (hold || state < 0) return 0;
-  if (stop) return ours ? give_up("the program ends, or something in it has crashed", 0, 0) : 0;
+  if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE) || state < 0) return 0;
+  if (__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) return __atomic_load_n(&ours, __ATOMIC_ACQUIRE) ? give_up("the program ends, or something in it has crashed", 0, 0) : 0;
   if (!p || !p->y || !p->u || !p->v || p->w < 64 || p->h < 64 || p->y_row < p->w || p->uv_row < p->w / 2) return 0;      /* nothing that can be drawn, whatever size is asked for */
   { int pw, ph; if (!session_map_size(&pw, &ph) && (p->w < W || p->h < H)) return 0; }
   if (!state) {
@@ -533,28 +542,31 @@ int plane_draw(const cluster_picture *p, int turn)     /* 0: it does not work, n
   paint(next, p, turn);
   cost.ms += GetTickCount() - begun; worked = worked_ms() - worked; if (worked < 10000) cost.cpu += worked; cost.n++;
   /* only now, so that next to nothing can happen between this look and the change */
-  if (!read_register(FIRST, &a) || !read_register(SECOND, &b) || !read_register(ORDER, &order)) return give_up("the display's driver does not answer", GetLastError(), 0);
-  if (ours && !(is_ours(a) && is_ours(b))) {           /* the unit has set up its display anew, or another program does what we do */
+  if (!read_register(FIRST, &a) || !read_register(SECOND, &b)) return give_up("the display's driver does not answer", GetLastError(), 0);
+  if (!no_order && !read_register(ORDER, &order)) {
+    if (!on_30() || order_seen) return give_up("the display's driver does not answer", GetLastError(), 0);
+    no_order = 1;
+    LOG("[plane] the order of the planes cannot be read: it is not looked at");
+  } else if (!no_order) order_seen = 1;
+  if (__atomic_load_n(&ours, __ATOMIC_ACQUIRE) && !(is_ours(a) && is_ours(b))) {           /* the unit has set up its display anew, or another program does what we do */
     u32 now[2] = { 0, 0 };
     if (!cars_own(&now[0], &now[1], 0) || a != now[0] || b != now[1]) return give_up("another program has the driver display", a, b);
     if (t - taken_at >= TAKEN_SPAN) taken_row = 0;     /* now and then on a long drive is not "again and again" */
     taken_at = t; taken++;
     if (++taken_row > TAKEN_MOST) return give_up("the car takes the driver display back again and again", a, b);
-    changing = 1;
-    __sync_synchronize();
+    __atomic_store_n(&changing, 1, __ATOMIC_SEQ_CST);
     cars[0] = a; cars[1] = b;
     __sync_synchronize();
-    changing = 0;
+    __atomic_store_n(&changing, 0, __ATOMIC_RELEASE);
     LOG("[plane] the car has set its own addresses again, %x and %x: ours once more", a, b);
   }
-  if (!ours && (a != cars[0] || b != cars[1])) return give_up("the display reads other addresses than the car's", a, b);
-  changing = 1;
-  __sync_synchronize();                                /* plane_stop writes and reads the two the other way round */
-  if (stop) { changing = 0; return give_up("the program ends, or something in it has crashed", 0, 0); }
-  ours = 1;                                            /* before the call: a crash inside it is put right as well */
+  if (!__atomic_load_n(&ours, __ATOMIC_ACQUIRE) && (a != cars[0] || b != cars[1])) return give_up("the display reads other addresses than the car's", a, b);
+  __atomic_store_n(&changing, 1, __ATOMIC_SEQ_CST);    /* plane_stop writes and reads the two the other way round */
+  if (__atomic_load_n(&stop, __ATOMIC_SEQ_CST)) { __atomic_store_n(&changing, 0, __ATOMIC_RELEASE); return give_up("the program ends, or something in it has crashed", 0, 0); }
+  __atomic_store_n(&ours, 1, __ATOMIC_RELEASE);        /* before the call: a crash inside it is put right as well */
   int put = write_both(phys[next], phys[next]);
   __sync_synchronize();
-  changing = 0;
+  __atomic_store_n(&changing, 0, __ATOMIC_RELEASE);
   if (!put) return give_up("the display does not take our address", phys[next], 0);
   last_at = GetTickCount();
   next ^= 1;
@@ -580,11 +592,11 @@ int plane_draw(const cluster_picture *p, int turn)     /* 0: it does not work, n
 
 void plane_close(void)                                 /* the driver display is the navigation's again, with what it has drawn meanwhile */
 {
-  if (state < 0 && ours) let_go();                     /* it was refused before */
+  if (state < 0 && __atomic_load_n(&ours, __ATOMIC_ACQUIRE)) let_go();                     /* it was refused before */
   if (state <= 0) return;
   let_go();
   mark(0);
-  state = ours ? -1 : 0;
+  state = (__atomic_load_n(&ours, __ATOMIC_ACQUIRE) || surface_bad) ? -1 : 0;
   LOG("[plane] closed after %u frames, taken back %u times", frames, taken);
 }
-void plane_forget(void) { if (state < 0 && !ours) state = 0; }  /* a new session may try again */
+void plane_forget(void) { if (state < 0 && !__atomic_load_n(&ours, __ATOMIC_ACQUIRE) && !surface_bad) state = 0; }  /* a new session may try again */
