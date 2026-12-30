@@ -17,7 +17,8 @@ static u32 stats_at, started_at, part_at;
 static int map_ours, map_over;                         /* an IHU 3.0 with the live map: this session's map goes to cluster.c; over: not in this session any more */
 static u32 map_quiet;                                  /* since when the phone has stopped it, 0: it has not */
 static aa_counts before;
-static int aac_asked, aac_proven, aac_refused, got_to;   /* this session's music is asked for as AAC; it came once; a phone broke off over it, or so it seems; the last stage */
+static volatile int aac_asked;
+static int aac_proven, aac_refused, got_to;            /* this session's music is asked for as AAC; it came once; a phone broke off over it, or so it seems; the last stage */
 static u32 runs_at;
 static const char *volatile plain_why;                 /* session_plain_sound */
 static struct { int on, in, step, x, y; } pinch;       /* session_map_pinch: whether the phone knows of fingers there, which way, how far it is (0: none under way), and around which point */
@@ -124,7 +125,7 @@ static void on_event(void *c, int e, int a, int b, const char *t)
     if ((a == AA_ENDED || a == AA_FAILED) && g_set.ui_theme == 2 && core && aa_theme_trouble(core)) { g_set.ui_theme = 1; settings_save(); LOGE("[session] the phone does not bear another theme while it runs: from now on it is told one as it connects only"); }
     if (a == AA_RUNNING) turn_proven = 1;              /* what goes wrong after that has another cause */
     if (a == AA_FAILED && turn_ours && !turn_proven) { turn_refused = 1; LOGE("[session] it failed with version 4.3: from now on 1.6 is asked for, and the phone draws the next turn itself"); }
-    if ((a == AA_ENDED || a == AA_FAILED) && aac_asked && !aac_proven && got_to >= AA_DISCOVERY && got_to < AA_RUNNING && !aac_refused) { aac_refused = 1; LOGE("[session] it ended while the channels were being set up, with the music offered as AAC: as plain samples from now on, until the app is started again"); }
+    if ((a == AA_ENDED || a == AA_FAILED) && __atomic_load_n(&aac_asked, __ATOMIC_ACQUIRE) && !aac_proven && got_to >= AA_DISCOVERY && got_to < AA_RUNNING && !aac_refused) { aac_refused = 1; LOGE("[session] it ended while the channels were being set up, with the music offered as AAC: as plain samples from now on, until the app is started again"); }
     got_to = a;
     if (a == AA_RUNNING) runs_at = GetTickCount();
     show_stage(a, t);
@@ -347,10 +348,12 @@ void session_open(int wireless)
   }
   map_low = song ? 1 : g_set.map_song && wide ? -1 : 0;
   c.map_touch = wide && g_set.live_touch;
-  aac_asked = c.aac = wireless && g_set.wifi_aac && !aac_refused;
+  __atomic_store_n(&plain_why, 0, __ATOMIC_RELEASE);
+  c.aac = wireless && g_set.wifi_aac && !aac_refused;
+  __atomic_store_n(&aac_asked, c.aac, __ATOMIC_RELEASE);
   c.sound_ahead = wireless ? 16 : 0;
   c.location = g_set.car_position && !old_unit();      /* only if it is wanted, and only seen on a 3.2 */
-  plain_why = 0; got_to = 0; far_at = GetTickCount() - 1000;
+  got_to = 0; far_at = GetTickCount() - 1000;
   sound_way(wireless);
   put(c.bluetooth, sizeof c.bluetooth, g_set.bluetooth);
   put(c.name, sizeof c.name, "Android Auto+");
@@ -454,11 +457,10 @@ void session_smaller(void)
   usb_retry();
 }
 
-void session_plain_sound(const char *why) { if (aac_asked) plain_why = why; }     /* called with the core at work: session_tick does it */
-static void plain_sound(void)
+void session_plain_sound(const char *why) { if (__atomic_load_n(&aac_asked, __ATOMIC_ACQUIRE)) __atomic_store_n(&plain_why, why, __ATOMIC_RELEASE); }     /* called with the core at work: session_tick does it */
+static void plain_sound(const char *why)
 {
-  LOGE("[session] %s: plain samples from now on, and the phone is asked once more", plain_why);
-  plain_why = 0; aac_asked = 0;
+  LOGE("[session] %s: plain samples from now on, and the phone is asked once more", why);
   g_set.wifi_aac = 0;
   settings_save();
   usb_retry();
@@ -481,7 +483,7 @@ void session_tick(void)
     if (l >= 0) { look--; LOG("[session] small view, %d of %d lines: the phone %s (brightest point below: %d)", part_h, used_h, l < 24 ? "has laid itself out for it" : "still draws below it", l); }
   }
   if (map_ours && !map_over && (g_set.map != MAP_LIVE || !g_set.display)) { LOG("[session] the driver display's map is switched off"); map_over = 1; cluster_stop(); aa_map(core, 0); }
-  if (aac_asked && !aac_proven && !plain_why && aa_stage_of(core) == AA_RUNNING) {
+  if (__atomic_load_n(&aac_asked, __ATOMIC_ACQUIRE) && !aac_proven && !__atomic_load_n(&plain_why, __ATOMIC_ACQUIRE) && aa_stage_of(core) == AA_RUNNING) {
     aa_counts c;
     aa_get_counts(core, &c);
     if (c.music_kind == 4) { aac_proven = 1; LOG("[session] the phone sends its music as AAC"); }
@@ -499,7 +501,8 @@ void session_tick(void)
     before = c; decoded = video_pictures; drawn = screen_drawn; stats_at = now;
   }
   lock_out(&lk);
-  if (plain_why) plain_sound();
+  const char *pw = __atomic_exchange_n(&plain_why, 0, __ATOMIC_ACQ_REL);
+  if (pw && __atomic_exchange_n(&aac_asked, 0, __ATOMIC_ACQ_REL)) plain_sound(pw);
 }
 
 /* ---- fingers ----

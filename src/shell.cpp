@@ -104,7 +104,7 @@ public:
   QQuickView *const view;
 
   AutoShell(QQuickView *v, QIVIBuiltInSystemUI *ui)
-    : QObject(0), view(v), sysui(ui), timer(0), ticks(0), changing(false), allowed(false), loaded(false), frames(0), blank(0), beat(0), quick(0), beats(0), seen(0),
+    : QObject(0), view(v), sysui(ui), timer(0), ticks(0), changing(false), save_pending(false), allowed(false), loaded(false), frames(0), blank(0), beat(0), quick(0), beats(0), seen(0),
       described(0), told_keys(0), logs_seen(~0u), pressed(0), touches(false), mouse_only(-1), shown(-1), told_size(0), told_taken(0), plane_rows(0), pages(0), top(0), smaller(false), last(), said(),
       by_car(false), done(false), opened(false), at(0), at_since(0), since(0), last_ask(0), asked_closed(0), asked_open(0), born(GetTickCount()), tick(born), clock(wall()) { }
 
@@ -150,9 +150,9 @@ public:
   {
     LOG("[view] notifyDidSetWidgetState");
     changing = false;
+    if (sysui) sysui->reportDidSetWidgetStateCompleted(QIVIBuiltInSystemUI::DrawingResultFirstDrawCompleted);
     applyLayout();
     plane();
-    sysui->reportDidSetWidgetStateCompleted(QIVIBuiltInSystemUI::DrawingResultFirstDrawCompleted);
     watch();
   }
 
@@ -289,7 +289,7 @@ public:
     if (l.layoutState == 4 && l.width >= 300 && l.height >= 300 && (l.width != g_set.full_w || l.height != g_set.full_h)) {
       LOG("[view] the full screen is %dx%d here, not %dx%d: the next session fits it", l.width, l.height, g_set.full_w, g_set.full_h);
       g_set.full_w = l.width; g_set.full_h = l.height;
-      settings_save();
+      save_pending = true;
     }
     show();
   }
@@ -359,6 +359,7 @@ private:
   }
   void onBeat()
   {
+    if (save_pending) { save_pending = false; settings_save(); }
     bool fast = allowed && shown == 1;
     if (fast && !quick) quick = startTimer(5, Qt::PreciseTimer);
     else if (!fast && quick) { killTimer(quick); quick = 0; }
@@ -486,7 +487,7 @@ private:
 
   QIVIBuiltInSystemUI *sysui;
   int timer, ticks;
-  bool changing, allowed, loaded;
+  bool changing, save_pending, allowed, loaded;
   unsigned frames, blank;
   int beat;                                            /* the timer of onBeat */
   int quick;                                           /* the timer of onPicture, 0: not running */

@@ -225,7 +225,6 @@ static LONG on_crash(void **info)
     n += fmt(t + n, (int)sizeof t - n, "\r\n");
     WriteFile(out, t, (DWORD)n, &put, 0);
     FlushFileBuffers(out);
-    applog_write(t, (unsigned)n);
   }
   __sync_lock_release(&in_crash);
   return 0;                                            /* EXCEPTION_CONTINUE_SEARCH */
