@@ -76,6 +76,8 @@ static int cures;                                      /* so often because they 
 static u32 cured_at;
 static u32 shows, asks, up_at, up_fed, key_since, key_asked, key_asks;
 static HANDLE thread, gone, qev, qm, pm, cm;
+static lock pace_lk;
+static int pace_lk_ok;
 static char why[120];
 
 static void fail(const char *t, hr r)
@@ -105,7 +107,8 @@ static int ready(void)
   if (!cm) cm = CreateMutexW(0, 0, 0);
   if (!qev) qev = CreateEventW(0, 0, 0, 0);
   if (!gone) gone = CreateEventW(0, 1, 0, 0);
-  return qm && pm && cm && qev && gone;
+  if (!pace_lk_ok) { lock_init((void *)&pace_lk); pace_lk_ok = 1; }
+  return qm && pm && cm && qev && gone && pace_lk_ok;
 }
 static int take(HANDLE m, u32 ms) { u32 r = WaitForSingleObject(m, ms); return r == 0 || r == 0x80; }
 
@@ -303,6 +306,8 @@ void graph30_give(const u8 *p, u32 n)
   const u8 *q;
   u32 k, at = 0, total = 0, w, h;
   int parts = 0, r, more = 0, idr = 0, pic = 0, had_s = 0, had_p = 0, full = 0, s = state;
+  when w_in = next_when;
+  next_when.known = 0;
   frame *x, *old = 0;
   if (s != G30_OPENING && s != G30_READY && s != G30_PICTURE) return;
   while (parts < 128 && (r = piece(p, n, &at, &part[parts].p, &part[parts].n)) > 0) parts++;
@@ -327,8 +332,7 @@ void graph30_give(const u8 *p, u32 n)
   else if (need_key) return;
   if (total > (u32)(P.w * P.h * 3)) { I.odd++; need_key = 1; return; }     /* more than the decoder was promised */
   if (!(x = ihu_alloc(sizeof *x + total))) { need_key = 1; I.overflow++; return; }
-  if (next_when.known) x->w = next_when; else { memset(&x->w, 0, sizeof x->w); x->w.came = GetTickCount(); }
-  next_when.known = 0;
+  if (w_in.known) x->w = w_in; else { memset(&x->w, 0, sizeof x->w); x->w.came = GetTickCount(); }
   x->vt = frame_vt; x->refs = 1; x->n = total; x->key = (u8)(idr && !more); x->more = (u8)more;
   u8 *o = x->d;
 #define PUT(a, m) do { o[0] = (u8)((m) >> 24); o[1] = (u8)((m) >> 16); o[2] = (u8)((m) >> 8); o[3] = (u8)(m); memcpy(o + 4, a, m); o += 4 + (m); } while (0)
@@ -454,10 +458,11 @@ OURS hr m_wants(void *s, void *a) { (void)s; return M(mid.to_mem, 5, void *)(mid
  * and were shown is what the eye sees. A longer time between them is the phone's own: it sends nothing while nothing moves. */
 enum { INSIDE = 32, PACE = 300, ONE_MOVE = 50 };
 static when in_dec[INSIDE];
-static volatile u32 dec_in, dec_out;                   /* the graph thread's; the decoder's */
-static struct { u32 n, sum[4], most[4], moves, came, came_most, came_late, shown, shown_most, shown_late, shown_close, paused, left; } pace;
+static volatile u32 dec_in, dec_out;                   /* protected by pace_lk; names kept for tests/graph30_test.c */
+typedef struct { u32 n, sum[4], most[4], moves, came, came_most, came_late, shown, shown_most, shown_late, shown_close, paused, left; } pace_stats;
+static pace_stats pace;
 static when last_when;
-static u32 last_shown;
+static u32 last_shown, idle_in, idle_out, idle_since, pace_touch_lines;
 static volatile int pace_lost;
 /* What waits behind a picture that has come out of the decoder. The renderer takes one in 33 ms and the phone makes one in 33 ms, so a queue that
  * has once arisen never goes away by itself (seen in a car: five to seven inside the decoder for as long as the car was driven, 200 to 330 ms).
@@ -465,58 +470,56 @@ static volatile int pace_lost;
  * one in the same 33 ms: the picture does not stop. Never two within APART, none of the FIRST, never the newest one. */
 enum { BEHIND = 1, APART = 8, FIRST = 3, VAIN = 24 };
 static struct { u32 taken, apart, vain; } line;        /* since the filters started; since the last one passed over; passed over since the queue was last short */
-static int passed_over(int known)                      /* the decoder's thread; this picture is counted out already */
+static void pace_anew(void)
 {
-  int late = whole > 3;                                /* far behind, whatever is inside */
-  line.apart++;
-  if (line.taken < FIRST) return 0;
-  if (known) {
-    int behind = (int)(dec_in - dec_out + whole);      /* below 0 for a moment, when pace_idle puts the count right just as one comes out */
-    if (behind <= BEHIND) line.vain = 0;
-    else if (!late && line.apart >= APART) {
-      if (line.vain++ < VAIN) late = 1;
-      else { pace_lost = 1; LOG("[pace] %u passed over and still %d seem to wait: the count is not believed until the next pause", VAIN, behind); }
-    }
-  }
-  if (late) line.apart = 0;
-  return late;
+  lock_in((void *)&pace_lk);
+  pace_lost = 0; dec_in = dec_out = 0;
+  memset(&line, 0, sizeof line); memset(&pace, 0, sizeof pace);
+  last_when.known = 0; last_shown = 0;
+  idle_in = idle_out = idle_since = 0;
+  lock_out((void *)&pace_lk);
 }
-static void pace_anew(void) { pace_lost = 0; dec_in = dec_out = 0; memset(&line, 0, sizeof line); memset(&pace, 0, sizeof pace); last_when.known = 0; }      /* nothing is inside the filters */
-static void pace_in(const when *w) { when *to = &in_dec[dec_in % INSIDE]; *to = *w; to->fed = GetTickCount(); FENCE(); dec_in++; }
+static void pace_in(const when *w)
+{
+  u32 now = GetTickCount();
+  lock_in((void *)&pace_lk);
+  if (!pace_lost) {
+    if ((u32)(dec_in - dec_out) >= INSIDE) pace_lost = 1;
+    else { when *to = &in_dec[dec_in % INSIDE]; *to = *w; to->fed = now; dec_in++; }
+  }
+  lock_out((void *)&pace_lk);
+}
 static void pace_idle(void)                            /* the graph thread, with nothing to give: half a second without one going in or coming out, and none is inside */
 {
-  static u32 in, out, since;
   u32 t = GetTickCount();
-  if (in != I.fed || out != I.decoded || inside || !since) { in = I.fed; out = I.decoded; since = t ? t : 1; return; }
-  if (t - since >= 500 && (pace_lost || dec_in != dec_out)) { dec_out = dec_in; line.vain = 0; FENCE(); pace_lost = 0; }
+  if (!t) t = 1;
+  lock_in((void *)&pace_lk);
+  u32 fed_now = __atomic_load_n(&I.fed, __ATOMIC_ACQUIRE);
+  u32 dec_now = __atomic_load_n(&I.decoded, __ATOMIC_ACQUIRE);
+  int in_now = __atomic_load_n(&inside, __ATOMIC_ACQUIRE);
+  if (idle_in != fed_now || idle_out != dec_now || in_now || !idle_since) {
+    idle_in = fed_now; idle_out = dec_now; idle_since = t;
+  } else if (t - idle_since >= 500 && (pace_lost || dec_in != dec_out)) {
+    dec_out = dec_in; line.vain = 0; pace_lost = 0;
+  }
+  lock_out((void *)&pace_lk);
+}
+static void pace_log(const pace_stats *p)
+{
+  u32 n = p->n, m = p->moves ? p->moves : 1;
+  if (!n) return;
+  LOG("[pace] %u pictures, ms on average/at most: to the decoder %u/%u, in it %u/%u, the renderer %u/%u, all of it %u/%u. %u of them followed one that the phone made within %d ms: came %u/%u, %u over 50; shown %u/%u, %u over 50, %u under 17. The phone itself paused %u times; not shown %u",
+      n, p->sum[0] / n, p->most[0], p->sum[1] / n, p->most[1], p->sum[2] / n, p->most[2], p->sum[3] / n, p->most[3], p->moves, ONE_MOVE,
+      p->came / m, p->came_most, p->came_late, p->shown / m, p->shown_most, p->shown_late, p->shown_close, p->paused, p->left);
 }
 static void pace_say(void)
 {
-  u32 n = pace.n, m = pace.moves ? pace.moves : 1;
-  if (!n) return;
-  LOG("[pace] %u pictures, ms on average/at most: to the decoder %u/%u, in it %u/%u, the renderer %u/%u, all of it %u/%u. %u of them followed one that the phone made within %d ms: came %u/%u, %u over 50; shown %u/%u, %u over 50, %u under 17. The phone itself paused %u times; not shown %u",
-      n, pace.sum[0] / n, pace.most[0], pace.sum[1] / n, pace.most[1], pace.sum[2] / n, pace.most[2], pace.sum[3] / n, pace.most[3], pace.moves, ONE_MOVE,
-      pace.came / m, pace.came_most, pace.came_late, pace.shown / m, pace.shown_most, pace.shown_late, pace.shown_close, pace.paused, pace.left);
+  pace_stats snap;
+  lock_in((void *)&pace_lk);
+  snap = pace;
   memset(&pace, 0, sizeof pace);
-}
-static void pace_out(const when *w, u32 out, u32 done)  /* the renderer has it since `done` */
-{
-  static u32 lines;
-  u32 step[4] = { w->fed - w->came, out - w->fed, done - out, done - w->came };
-  for (int i = 0; i < 4; i++) { if ((int)step[i] < 0) step[i] = 0; pace.sum[i] += step[i]; if (step[i] > pace.most[i]) pace.most[i] = step[i]; }
-  if (w->known && last_when.known) {
-    u32 made = w->stamp - last_when.stamp, came = w->came - last_when.came, shown = done - last_shown;
-    if (made > ONE_MOVE) pace.paused++;
-    else {
-      pace.moves++; pace.came += came; pace.shown += shown;
-      if (came > pace.came_most) pace.came_most = came;
-      if (shown > pace.shown_most) pace.shown_most = shown;
-      pace.came_late += came > 50; pace.shown_late += shown > 50; pace.shown_close += shown < 17;
-    }
-  }
-  last_when = *w; last_shown = done;
-  if (w->touch && (lines++ < 40 || lines % 10 == 0)) LOG("[pace] a finger on a still picture: the phone's next picture came %u ms later, and the renderer had it %u ms after that", w->came - (w->touch & ~1u), done - w->came);
-  if (++pace.n >= PACE) pace_say();
+  lock_out((void *)&pace_lk);
+  pace_log(&snap);
 }
 
 static hr give_on(void *sample);
@@ -533,22 +536,78 @@ static hr give_on(void *sample)
   int moved = P.wide != P.w;
   u8 *d = 0;
   if (!sample) return E_PTR;
-  I.decoded++;
-  when w; int known = !pace_lost && dec_out != dec_in; u32 out = GetTickCount();
-  if (known) { FENCE(); w = in_dec[dec_out % INSIDE]; dec_out++; }
+  __atomic_add_fetch(&I.decoded, 1, __ATOMIC_RELEASE);
+  when w = { 0 };
+  int known;
+  u32 out = GetTickCount();
+  lock_in((void *)&pace_lk);
+  known = !pace_lost && dec_out != dec_in;
+  if (known) { w = in_dec[dec_out % INSIDE]; dec_out++; }
+  lock_out((void *)&pace_lk);
   if (!I.bytes) { I.bytes = (u32)M(sample, 11)(sample); LOG("[graph] the first picture has come out of the decoder: it holds %u bytes", I.bytes); }
   if (!gate) return 0;
   if (moved && (I.bytes != 4 || M(sample, 3, u8 **)(sample, &d) < 0 || !d || ((u32)d & 3))) { fail("the decoder's picture is not an address", 0); return 0; }
-  if (passed_over(known)) {
+  u32 wq = __atomic_load_n(&whole, __ATOMIC_ACQUIRE);
+  int late = wq > 3, log_vain = 0, log_behind = 0;
+  lock_in((void *)&pace_lk);
+  line.apart++;
+  if (line.taken >= FIRST && known && !pace_lost) {
+    int behind = (int)((u32)(dec_in - dec_out) + wq);
+    if (behind <= BEHIND) line.vain = 0;
+    else if (!late && line.apart >= APART) {
+      if (line.vain++ < VAIN) late = 1;
+      else { pace_lost = 1; log_vain = 1; log_behind = behind; }
+    }
+  }
+  if (late) {
+    line.apart = 0;
     pace.left++;
     if (known && w.known && last_when.known && w.stamp - last_when.stamp <= ONE_MOVE) { last_when.stamp = w.stamp; last_when.came = w.came; }     /* not a pause of the phone's */
-    return 0;
   }
+  lock_out((void *)&pace_lk);
+  if (log_vain) LOG("[pace] %u passed over and still %d seem to wait: the count is not believed until the next pause", VAIN, log_behind);
+  if (late) return 0;
   if (moved) *(u32 *)d += (u32)P.from;
   hr r = M(mid.to_mem, 6, void *)(mid.to_mem, sample);
   if (moved) *(u32 *)d -= (u32)P.from;
-  if (!r && known) pace_out(&w, out, GetTickCount());
-  if (!r) line.taken++;
+  if (!r) {
+    u32 done = GetTickCount(), touch_wait = 0, touch_ren = 0;
+    int do_touch = 0;
+    pace_stats snap = { 0 };
+    lock_in((void *)&pace_lk);
+    line.taken++;
+    if (known) {
+      u32 step[4] = { w.fed - w.came, out - w.fed, done - out, done - w.came };
+      for (int i = 0; i < 4; i++) {
+        if ((int)step[i] < 0) step[i] = 0;
+        pace.sum[i] += step[i];
+        if (step[i] > pace.most[i]) pace.most[i] = step[i];
+      }
+      if (w.known && last_when.known) {
+        u32 made = w.stamp - last_when.stamp, came = w.came - last_when.came, shown = done - last_shown;
+        if (made > ONE_MOVE) pace.paused++;
+        else {
+          pace.moves++; pace.came += came; pace.shown += shown;
+          if (came > pace.came_most) pace.came_most = came;
+          if (shown > pace.shown_most) pace.shown_most = shown;
+          pace.came_late += came > 50; pace.shown_late += shown > 50; pace.shown_close += shown < 17;
+        }
+      }
+      last_when = w; last_shown = done;
+      if (w.touch) {
+        u32 ln = pace_touch_lines++;
+        if (ln < 40 || (ln + 1) % 10 == 0) {
+          do_touch = 1;
+          touch_wait = w.came - (w.touch & ~1u);
+          touch_ren = done - w.came;
+        }
+      }
+      if (++pace.n >= PACE) { snap = pace; memset(&pace, 0, sizeof pace); }
+    }
+    lock_out((void *)&pace_lk);
+    if (do_touch) LOG("[pace] a finger on a still picture: the phone's next picture came %u ms later, and the renderer had it %u ms after that", touch_wait, touch_ren);
+    if (snap.n) pace_log(&snap);
+  }
   if (!r) { if (!I.drawn++) LOG("[graph] the renderer has taken the first picture"); I.fails = 0; if (gate && state == G30_READY) state = G30_PICTURE; }
   else { if (!I.fails) LOGE("[graph] the renderer refuses a picture: %x, %u ms after it was put up for time %u, the mode is %d", (unsigned)r, GetTickCount() - up_at, shows, plane_mode()); if (ADD(I.fails, 1) >= 30) fail("the renderer does not take the pictures", r); }
   return r;
@@ -833,7 +892,7 @@ static void guard(void)
   m = plane_mode();
   if (on) {
     if (m != PLANE_MODE) { LOG("[graph] the display went to mode %d: the picture steps aside", m); aside = 1; hide(); part(); }
-    else if (started && s == G30_READY && I.fed - up_fed >= 10 && t - up_at > 6000) fail("pictures go into the decoder and none comes out", 0);
+    else if (started && s == G30_READY && __atomic_load_n(&I.fed, __ATOMIC_ACQUIRE) - up_fed >= 10 && t - up_at > 6000) fail("pictures go into the decoder and none comes out", 0);
     return;
   }
   if (s != G30_READY && s != G30_PICTURE) return;
@@ -891,8 +950,8 @@ static DWORD run(void *unused)
     x->first = (u8)fresh; fresh = 0;
     if (!x->more) pace_in(&x->w);                      /* it may come out before the call is over */
     enter(); hr r = M(G.dmem, 6, void *)(G.dmem, x); leave();
-    if (r) pace_lost = 1;                              /* one less may come out: which is which is not known any more, until the filters start anew */
-    drop(x); I.fed++;
+    if (r) { lock_in((void *)&pace_lk); pace_lost = 1; lock_out((void *)&pace_lk); }     /* one less may come out: which is which is not known any more, until the filters start anew */
+    drop(x); __atomic_add_fetch(&I.fed, 1, __ATOMIC_RELEASE);
     if (r) bad++; else bad = 0;
     if (r && bad == 1) LOGE("[graph] the decoder refuses a picture: %x", (unsigned)r);
     if ((bad >= 3 && cure("the decoder", r)) || (I.fails >= 3 && cure("the renderer", 0))) { bad = 0; continue; }
@@ -909,7 +968,7 @@ static DWORD run(void *unused)
   if (clean) pace_say();
   if (!on && clean) note(GONE);
   LOG("[graph] the filters are let go: %u pictures went in, %u came out, %u were taken by the renderer; %u whole ones, %u unreadable, queue full %u times, %u in parts",
-      I.fed, I.decoded, I.drawn, I.key, I.odd, I.overflow, I.pieces);
+      I.fed, __atomic_load_n(&I.decoded, __ATOMIC_ACQUIRE), I.drawn, I.key, I.odd, I.overflow, I.pieces);
   SetEvent(gone);
   return 0;
 }
@@ -951,6 +1010,7 @@ int graph30_open(int w, int h, int from, int wide, int pw, int ph)
   if (P.dh > (ph & ~3)) { P.dh = ph & ~3; P.dw = (P.dh * wide / h) & ~3; }
   g = gcd(P.dw * h, P.dh * wide); P.ax = P.dw * h / g; P.ay = P.dh * wide / g;
   memset(&I, 0, sizeof I); I.sw = cfg_w; I.sh = cfg_h;
+  memset(&next_when, 0, sizeof next_when);
   tables();
   __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); lit = quit = 0; __atomic_store_n(&started, 0, __ATOMIC_RELEASE); __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); __atomic_store_n(&away, 0, __ATOMIC_RELEASE); cures = 0; aside = 0; waits = -2; key_since = key_asked = key_asks = 0;
   if (!take(qm, 100)) { fail("the queue is held", 0); ReleaseMutex(cm); return 0; }
