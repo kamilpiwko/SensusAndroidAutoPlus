@@ -11,7 +11,7 @@ typedef struct {
 } track;
 
 static track tr[FINGERS_MOST];
-static int n_tr;
+static volatile int n_tr;
 static long long near2, jump2, pair2;                  /* squares: found again within; a jump from; a pairing is doubted from */
 static fingers_count count;
 
@@ -20,10 +20,10 @@ void fingers_reset(int wide)
   if (wide < 100) wide = 100;
   long long again = wide * 80 / 768, jump = wide * 120 / 768, pair = wide * 40 / 768;      /* 80, 120 and 40 points of a screen 768 wide */
   near2 = again * again; jump2 = jump * jump; pair2 = pair * pair;
-  n_tr = 0;
+  __atomic_store_n(&n_tr, 0, __ATOMIC_RELEASE);
   count = (fingers_count){ 0 };
 }
-int fingers_down(void) { return n_tr; }
+int fingers_down(void) { return __atomic_load_n(&n_tr, __ATOMIC_ACQUIRE); }
 const fingers_count *fingers_counted(void) { return &count; }
 
 static long long far2(long long ax, long long ay, long long bx, long long by) { return (ax - bx) * (ax - bx) + (ay - by) * (ay - by); }
@@ -41,7 +41,7 @@ static void told_gone(unsigned now, int at_once, fingers_tell tell, void *ctx)
     if (tr[j].gone && (at_once || now - tr[j].gone_at >= FINGERS_HOLD_MS || (n_tr == 1 && !tr[j].went))) {      /* a tap is not kept waiting */
       say(tell, ctx, n_tr > 1 ? 6 : 1, j);
       for (int k = j; k < n_tr - 1; k++) tr[k] = tr[k + 1];
-      n_tr--;
+      __atomic_store_n(&n_tr, n_tr - 1, __ATOMIC_RELEASE);
     } else j++;
   }
 }
@@ -52,9 +52,15 @@ void fingers_let_go(fingers_tell tell, void *ctx) { for (int j = 0; j < n_tr; j+
 void fingers_sample(const finger_seen *seen, int n, unsigned now, fingers_tell tell, void *ctx)
 {
   finger_seen cur[FINGERS_MOST];
+  int m = 0;
   if (n < 0) n = 0;
   if (n > FINGERS_MOST) n = FINGERS_MOST;
-  for (int i = 0; i < n; i++) cur[i] = seen[i];
+  for (int i = 0; i < n; i++) {
+    int dup = 0;
+    for (int j = 0; j < m; j++) if (cur[j].id == seen[i].id) { dup = 1; break; }
+    if (!dup) cur[m++] = seen[i];
+  }
+  n = m;
   count.samples++;
 
   /* Two fingers known, two reported: which reading moves them least from where they were going? As reported, the two numbers crossed, or one
@@ -92,37 +98,57 @@ void fingers_sample(const finger_seen *seen, int n, unsigned now, fingers_tell t
     }
   }
 
+  int match[FINGERS_MOST], used[FINGERS_MOST] = { 0 }, any_new = 0;
+  for (int i = 0; i < n; i++) match[i] = -1;
+  /* Pass 1a: exact seen_id matches first so re-acquire never steals an active contact */
   for (int i = 0; i < n; i++) {
-    int k = -1;
-    for (int j = 0; j < n_tr; j++) if (tr[j].seen_id == cur[i].id) { k = j; break; }
-    if (k < 0) {                                       /* a number not known: one that went nearby a moment ago is the same finger */
-      long long best = 0;
-      for (int j = 0; j < n_tr; j++) {
-        if (!tr[j].gone || (n_tr == 1 && !tr[j].went)) continue;      /* a lone finger that never moved was a tap, and this is the next tap */
-        long long d = far2(cur[i].x, cur[i].y, tr[j].x, tr[j].y);
-        if (d <= near2 && (k < 0 || d < best)) { k = j; best = d; }
+    for (int j = 0; j < n_tr; j++) {
+      if (!used[j] && tr[j].seen_id == cur[i].id) {
+        match[i] = j; used[j] = 1; tr[j].gone = 0;
+        break;
       }
-      if (k >= 0) { tr[k].seen_id = cur[i].id; count.found_again++; }
     }
-    if (k < 0) {                                       /* a new finger: down, now */
-      int id = 0;
-      told_gone(now, 1, tell, ctx);                    /* one that went and is not this one: up first, or two quick taps would be two fingers down at once */
-      if (n_tr >= FINGERS_SENT) { count.left_out++; continue; }
-      for (int j = 0; j < n_tr; j++) if (tr[j].id == id) { id++; j = -1; }
-      track *t = &tr[n_tr++];
-      *t = (track){ 0 };
-      t->seen_id = cur[i].id; t->id = id; t->x = t->told_x = t->x0 = cur[i].x; t->y = t->told_y = t->y0 = cur[i].y;
-      say(tell, ctx, n_tr > 1 ? 5 : 0, n_tr - 1);
-      continue;
+  }
+  /* Pass 1b: re-acquire nearby gone tracks before evicting any remaining gone tracks */
+  for (int i = 0; i < n; i++) {
+    if (match[i] >= 0) continue;
+    int k = -1;
+    long long best = 0;
+    for (int j = 0; j < n_tr; j++) {
+      if (used[j] || !tr[j].gone || (n_tr == 1 && !tr[j].went)) continue;      /* a lone finger that never moved was a tap, and this is the next tap */
+      long long d = far2(cur[i].x, cur[i].y, tr[j].x, tr[j].y);
+      if (d <= near2 && (k < 0 || d < best)) { k = j; best = d; }
     }
-    track *t = &tr[k];
-    t->gone = 0;
+    if (k >= 0) {
+      tr[k].seen_id = cur[i].id; tr[k].gone = 0; used[k] = 1; match[i] = k;
+      count.found_again++;
+    } else any_new = 1;
+  }
+  /* Pass 2a: update all matched tracks */
+  for (int i = 0; i < n; i++) {
+    if (match[i] < 0) continue;
+    track *t = &tr[match[i]];
     if (n_tr == 2 && far2(cur[i].x, cur[i].y, t->x, t->y) > jump2 && t->jumps < 2) {      /* with two only: one finger may be as quick as it likes */
       t->jumps++; count.jumps++; continue; }      /* held back until it says so again */
     t->jumps = 0;
     t->vx = (t->vx + (cur[i].x - t->x) * 16) / 2; t->vy = (t->vy + (cur[i].y - t->y) * 16) / 2;
     t->x = cur[i].x; t->y = cur[i].y;
     if (!t->went && far2(t->x, t->y, t->x0, t->y0) > pair2) t->went = 1;
+  }
+  /* Pass 2b: evict genuinely unmatched gone tracks once, then add new fingers */
+  if (any_new) {
+    told_gone(now, 1, tell, ctx);
+    for (int i = 0; i < n; i++) {
+      if (match[i] >= 0) continue;
+      int id = 0, cur_n = n_tr;
+      if (cur_n >= FINGERS_SENT) { count.left_out++; continue; }
+      for (int j = 0; j < cur_n; j++) if (tr[j].id == id) { id++; j = -1; }
+      track *t = &tr[cur_n];
+      *t = (track){ 0 };
+      t->seen_id = cur[i].id; t->id = id; t->x = t->told_x = t->x0 = cur[i].x; t->y = t->told_y = t->y0 = cur[i].y;
+      __atomic_store_n(&n_tr, cur_n + 1, __ATOMIC_RELEASE);
+      say(tell, ctx, cur_n + 1 > 1 ? 5 : 0, cur_n);
+    }
   }
   for (int j = 0; j < n_tr; j++) {                     /* not reported any more: kept for a moment */
     int still = 0;

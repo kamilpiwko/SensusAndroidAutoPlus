@@ -214,6 +214,7 @@ void mic_open(int on);
 
 /* ---- car.c ---- */
 void car_start(void);
+void car_end(void);
 void car_processes(int all);                           /* writes to the log what runs, and looks for the car's own Android Auto */
 extern volatile int car_stock_app;
 u32 car_process_id(const char *name);                  /* 0: it does not run, or more than once */
@@ -232,6 +233,7 @@ void dim_again(void);                                  /* tell the car once more
 #define MAP_SIDE 120                                   /* of the still, a BMP; the car makes 100 of it */
 #define MAP_BYTES (54 + MAP_SIDE * MAP_SIDE * 3)
 void map_start(int start);
+void map_reset(void);
 void map_push(const u8 *p, u32 n, int config);
 int map_shown(void);
 int map_take(u8 *to);                                  /* 1: a new one, MAP_BYTES */

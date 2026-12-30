@@ -60,8 +60,8 @@ void car_processes(int all)
     p.size = sizeof p;
   } while (next(h, &p));
   if (snapshot_close) snapshot_close(h); else CloseHandle(h);
-  if (found != car_stock_app) LOG("[car] the car's own Android Auto %s", found ? "is running" : "has ended");
-  car_stock_app = found;
+  if (found != __atomic_load_n(&car_stock_app, __ATOMIC_ACQUIRE)) LOG("[car] the car's own Android Auto %s", found ? "is running" : "has ended");
+  __atomic_store_n(&car_stock_app, found, __ATOMIC_RELEASE);
 }
 
 u32 car_process_id(const char *name)
@@ -162,8 +162,8 @@ static int dark(int mode)
 
 /* ---- the driver display: only read, the car's menu sets it ---- */
 static volatile int small_display, display_view = -1;
-int car_small_display(void) { return small_display; }
-int car_display_view(void) { return display_view; }
+int car_small_display(void) { return __atomic_load_n(&small_display, __ATOMIC_ACQUIRE); }
+int car_display_view(void) { return __atomic_load_n(&display_view, __ATOMIC_ACQUIRE); }
 
 /* Not on an IHU 3.0: nothing of this was ever asked there, and what the numbers mean there is not known.
  * The kind is what the car's own DIMManager.exe takes for the size of the display (1: the 8-inch one, which gets no picture of any app; 2: the
@@ -192,44 +192,89 @@ static void look_at_display(void)
     make(setting); int k = kind_of(setting) & 0xFF; drop(setting);
     int small = k == 1 && kind == 1;
     if (k != kind) { kind = k; LOG("[car] the driver display is of kind %d", k); }
-    if (small != small_display) {
-      small_display = small;
+    if (small != __atomic_load_n(&small_display, __ATOMIC_ACQUIRE)) {
+      __atomic_store_n(&small_display, small, __ATOMIC_RELEASE);
       LOG("[car] %s", small ? "that is the 8-inch one, which shows no map: the phone is not asked for one" : "that is not the 8-inch one after all: the map is asked for again");
       session_map(small ? 0 : g_set.map && g_set.display);
     }
   }
   int v = -1, t = -1;
   if (user_make && user_drop && (view_of || theme_of)) { user_make(user); if (view_of) v = view_of(user) & 0xFF; if (theme_of) t = theme_of(user) & 0xFF; user_drop(user); }
-  if (v == display_view && t == theme) return;
-  display_view = v; theme = t;
+  if (v == __atomic_load_n(&display_view, __ATOMIC_ACQUIRE) && t == theme) return;
+  __atomic_store_n(&display_view, v, __ATOMIC_RELEASE); theme = t;
   LOG("[car] the driver display is set to view %d, theme %d", v, t);
 }
 
 /* ---- where the car is: AbstractQVICIFLocationCallback. Its second entry gives longitude and latitude in thousandths of a second of arc, then the
  * rest of the record (three shorts and eight bytes, whose meaning is not known) and the satellites. It is called about once a second. ---- */
+static void *place_obj;
+static unsigned char (*place_ask)(void *, int);
+static int place_bound;
+static volatile int place_lk, place_on, car_stopping;
+
 static int e7(int mas) { return mas / 9 * 25 + mas % 9 * 25 / 9; }      /* 3600000 to 10^7: fits in 32 bits all the way */
 static void place_gone(void *self) { (void)self; }
+static void place_other(void *self, int a, int b) { (void)self; (void)a; (void)b; }
 static void place_told(void *self, int lon, int lat, u32 a, u32 b, u32 c, u32 d, const void *satellites, int count)
 {
   static int told;
   (void)self; (void)a; (void)b; (void)c; (void)d; (void)satellites; (void)count;
+  if (!__atomic_load_n(&place_on, __ATOMIC_ACQUIRE)) return;
   if ((!lon && !lat) || lon < -648000000 || lon > 648000000 || lat < -324000000 || lat > 324000000) return;
   if (!told) { told = 1; LOG("[car] the first position has come"); }                /* never the position itself */
   session_location(e7(lat), e7(lon));
 }
-static void *const place_calls[2] = { (void *)place_gone, (void *)place_told };
+static void *const place_calls[20] = { (void *)place_gone, (void *)place_told, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other,
+                                       (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other, (void *)place_other };
 static const void *const place_listener[1] = { place_calls };
 
-static void place_start(void)
+static int place_start(void)
 {
   void *(*get)(void) = qvi("?GetInstance@QVICIFLocation@@SAPAV1@XZ");
   void (*begin)(void *) = qvi("?Initialize@QVICIFLocation@@QAAXXZ");
   unsigned char (*listen)(void *, const void *) = qvi("?SetOnEventCallback@QVICIFLocation@@QAA_NPAVAbstractQVICIFLocationCallback@@@Z");
   unsigned char (*ask)(void *, int) = qvi("?RequestGNSSData@QVICIFLocation@@QBA_N_N@Z");
-  void *it = get && begin && listen && ask ? get() : 0;
-  int heard = 0, asked = 0;
-  if (it) { begin(it); heard = listen(it, place_listener) & 0xFF; if (heard) asked = ask(it, 1) & 0xFF; }
-  LOG("[car] the car's position is heard: %d, asked for: %d", heard, asked);
+  if (!get || !begin || !listen || !ask) {
+    LOG("[car] the car's position is not supported on this unit");
+    return -1;
+  }
+  while (__atomic_exchange_n(&place_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+  if (__atomic_load_n(&car_stopping, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+    return 0;
+  }
+  void *it = place_obj ? place_obj : get();
+  if (!it) {
+    __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+    LOG("[car] the car's position is heard: 0, asked for: 0");
+    return 0;
+  }
+  place_obj = it; place_ask = ask;
+  if (!place_bound) { begin(it); place_bound = listen(it, place_listener) & 0xFF; }
+  int bound = place_bound;
+  int asked = bound ? (ask(it, 1) & 0xFF) : 0;
+  if (bound && asked) __atomic_store_n(&place_on, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+  LOG("[car] the car's position is heard: %d, asked for: %d", bound, asked);
+  return bound && asked ? 1 : 0;
+}
+
+static void place_stop(void)
+{
+  while (__atomic_exchange_n(&place_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+  int was = __atomic_exchange_n(&place_on, 0, __ATOMIC_ACQ_REL);
+  if (was && place_obj && place_ask) place_ask(place_obj, 0);
+  __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+  if (was) LOG("[car] the car's position is no longer asked for");
+}
+
+void car_end(void)
+{
+  __atomic_store_n(&car_stopping, 1, __ATOMIC_RELEASE);
+  while (__atomic_exchange_n(&place_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+  int was = __atomic_exchange_n(&place_on, 0, __ATOMIC_ACQ_REL);
+  if (was && place_obj && place_ask) place_ask(place_obj, 0);
+  __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
 }
 
 /* ---- */
@@ -250,11 +295,23 @@ static DWORD car_thread(void *unused)
   void *hu = info ? info() : 0;
   LOG("[car] the car's speed messages are heard: %d. Until one comes, the phone is told that the car stands", hu && listen ? listen(hu, hu_listener) & 0xFF : 0);
   const int display = !old_unit();
-  int placing = 0;
-  for (u32 i = 0; ; i++) {
+  int placing = 0, place_tries = 0, place_unavail = 0;
+  u32 place_try_at = 0;
+  for (u32 i = 0; !__atomic_load_n(&car_stopping, __ATOMIC_ACQUIRE); i++) {
     int mode = g_set.night, car = dark(mode), n = mode ? mode == 2 : car;      /* keep reading the car during a manual override */
     if (n != night) { night = n; LOG("[car] Android Auto is told: %s%s", n ? "night" : "day", mode ? " (as set by hand)" : ""); session_night(n); }
-    if (display && g_set.car_position && !placing) { placing = 1; place_start(); }      /* only on a 3.2, and only once "Position: Car" is chosen: before that the car is not asked */
+    if (display && !place_unavail) {                   /* only on a 3.2, and only while "Position: Car" is chosen */
+      if (g_set.car_position && !placing) {
+        if (!place_tries || (place_tries < 5 && GetTickCount() - place_try_at >= 10000)) {
+          place_try_at = GetTickCount(); place_tries++;
+          int r = place_start();
+          if (r > 0) { placing = 1; place_tries = 0; }
+          else if (r < 0) place_unavail = 1;
+        }
+      } else if (!g_set.car_position && placing) {
+        place_stop(); placing = 0; place_tries = 0;
+      } else if (!g_set.car_position) place_tries = 0;
+    }
     if (display) look_at_display();
     if (i % 3 == 2) processors();
     if (i % 15 == 14) {

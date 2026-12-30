@@ -246,3 +246,11 @@ void map_start(int start)                              /* a stream begins or end
   lock_out(&lk);
   SetEvent(work);
 }
+
+void map_reset(void)                                   /* session ended: forget the stream's settings */
+{
+  if (!work) return;
+  lock_in(&lk);
+  settings_n = 0;
+  lock_out(&lk);
+}

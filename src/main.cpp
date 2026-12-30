@@ -85,6 +85,7 @@ extern "C" int ihu_main(void)
   LOG("[view] exit %d", rc);
   plane_stop();
   permit_stop();
+  car_end();
   usb_end();
   session_bye();
   sound_quiet();

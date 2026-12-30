@@ -10,18 +10,22 @@
 static aa *core;
 static lock lk, ui_lk;
 static ui_state ui;
-static int placed, place_lat, place_lon;               /* the last position the car told */
-static int restricted, at_night, on_screen, crop_x, crop_y, used_w, used_h, by_air;
+static volatile int place_lk, placed, place_dirty;     /* the last position the car told; guarded by place_lk, never lk */
+static int place_lat, place_lon;
+static volatile int at_night;
+static int restricted, on_screen, crop_x, crop_y, used_w, used_h, by_air;
 static int part = 10000, part_h, look;                 /* session_part; the lines shown; look: tell the log whether the phone took the new layout */
 static u32 stats_at, started_at, part_at;
-static int map_ours, map_over;                         /* an IHU 3.0 with the live map: this session's map goes to cluster.c; over: not in this session any more */
+static int map_ours;                                   /* an IHU 3.0 with the live map: this session's map goes to cluster.c */
+static volatile int map_over;                          /* over: not in this session any more */
 static u32 map_quiet;                                  /* since when the phone has stopped it, 0: it has not */
 static aa_counts before;
-static volatile int aac_asked;
+static volatile int aac_asked, cur_stage = AA_IDLE;
 static int aac_proven, aac_refused, got_to;            /* this session's music is asked for as AAC; it came once; a phone broke off over it, or so it seems; the last stage */
 static u32 runs_at;
 static const char *volatile plain_why;                 /* session_plain_sound */
-static struct { int on, in, step, x, y; } pinch;       /* session_map_pinch: whether the phone knows of fingers there, which way, how far it is (0: none under way), and around which point */
+enum { PINCH_NEAR = 60, PINCH_FAR = 120, PINCH_MOVES = 10, PINCH_REST = 3 };
+static struct { int on, in, x, y, near, far; volatile int step; } pinch;       /* session_map_pinch: whether the phone knows of fingers there, which way, how far it is (0: none under way), and around which point */
 static u32 far_at;                                     /* when the phone last said how far it is */
 
 /* ---- what the screen shows ---- */
@@ -41,7 +45,7 @@ void ui_link(int connected, const char *head, const char *detail)
 void session_ui(ui_state *u)
 {
   lock_in(&ui_lk);
-  ui.stock_app = car_stock_app;
+  ui.stock_app = __atomic_load_n(&car_stock_app, __ATOMIC_ACQUIRE);
   memcpy(u, &ui, sizeof ui);
   lock_out(&ui_lk);
 }
@@ -62,7 +66,7 @@ static int has(const char *t, const char *what)
 }
 
 static volatile int silent;                            /* over Wi-Fi: it took the connection and never answered */
-int session_silent(void) { return silent; }
+int session_silent(void) { return __atomic_load_n(&silent, __ATOMIC_ACQUIRE); }
 
 static void show_stage(int stage, const char *why)
 {
@@ -74,7 +78,7 @@ static void show_stage(int stage, const char *why)
   if (has(why, "alert 4") || has(why, "authenti") || has(why, "certificate"))
     fmt(d, sizeof d, "The phone did not accept the %s. The log has its answer.", session_built_in() ? "app's own certificate" : "certificate from your USB stick");
   else if (by_air && has(why, "no answer to our greeting")) {   /* its server is still busy with a visitor that has gone */
-    silent = 1;
+    __atomic_store_n(&silent, 1, __ATOMIC_RELEASE);
     fmt(d, sizeof d, "The phone does not answer. In its Android Auto settings, menu: Stop head unit server, then Start head unit server. Then press Try again.");
   }
   else fmt(d, sizeof d, "%s", why);
@@ -99,7 +103,7 @@ static void on_map(void *c, const u8 *p, u32 n, int config)
 {
   (void)c;
   if (!map_ours) map_push(p, n, config);
-  else if (map_over) aa_map_done(core, 1);
+  else if (__atomic_load_n(&map_over, __ATOMIC_ACQUIRE)) aa_map_done(core, 1);
   else cluster_push(p, n, 0, config);
 }
 static void on_cover(void *c, const u8 *p, u32 n) { (void)c; dim_cover(p, n); }
@@ -108,12 +112,13 @@ static void on_audio(void *c, int stream, const u8 *p, u32 n) { (void)c; sound_d
 
 static void on_aac(void *c, const u8 *p, u32 n) { (void)c; sound_aac(p, n); }
 
-static int turn_ours, turn_refused, turn_proven;                    /* the next turn on the driver display's map is ours to show; the phone would not have it */
-int session_turn_ours(void) { return turn_ours; }
+static volatile int turn_ours;                                   /* the next turn on the driver display's map is ours to show */
+static int turn_refused, turn_proven;                              /* the phone would not have it */
+int session_turn_ours(void) { return __atomic_load_n(&turn_ours, __ATOMIC_ACQUIRE); }
 static volatile int map_low;                           /* 1: this phone keeps its map above the song's place; -1: there is no room for the song at all; 0: it was not asked to */
-int session_map_low(void) { return map_low > 0 && !map_over; }
-int session_song_fits(void) { return map_low >= 0 && !map_over; }      /* Music switched on in a session that began without it: the song is there at once, over the map's lower edge, and from the next connection on the map is above it */
-int session_map_light(void) { return g_set.map_theme ? g_set.map_theme == 1 : !at_night; }
+int session_map_low(void) { return __atomic_load_n(&map_low, __ATOMIC_ACQUIRE) > 0 && !__atomic_load_n(&map_over, __ATOMIC_ACQUIRE); }
+int session_song_fits(void) { return __atomic_load_n(&map_low, __ATOMIC_ACQUIRE) >= 0 && !__atomic_load_n(&map_over, __ATOMIC_ACQUIRE); }      /* Music switched on in a session that began without it: the song is there at once, over the map's lower edge, and from the next connection on the map is above it */
+int session_map_light(void) { return g_set.map_theme ? g_set.map_theme == 1 : !__atomic_load_n(&at_night, __ATOMIC_ACQUIRE); }
 
 static void on_event(void *c, int e, int a, int b, const char *t)
 {
@@ -121,10 +126,11 @@ static void on_event(void *c, int e, int a, int b, const char *t)
   (void)c;
   switch (e) {
   case AA_EV_STAGE:
-    if (a == AA_ENDED || a == AA_FAILED) { video_stop(); map_start(0); cluster_stop(); sound_quiet(); mic_open(0); }
+    __atomic_store_n(&cur_stage, a, __ATOMIC_RELEASE);
+    if (a == AA_ENDED || a == AA_FAILED) { video_stop(); map_start(0); map_reset(); cluster_stop(); sound_quiet(); mic_open(0); }
     if ((a == AA_ENDED || a == AA_FAILED) && g_set.ui_theme == 2 && core && aa_theme_trouble(core)) { g_set.ui_theme = 1; settings_save(); LOGE("[session] the phone does not bear another theme while it runs: from now on it is told one as it connects only"); }
     if (a == AA_RUNNING) turn_proven = 1;              /* what goes wrong after that has another cause */
-    if (a == AA_FAILED && turn_ours && !turn_proven) { turn_refused = 1; LOGE("[session] it failed with version 4.3: from now on 1.6 is asked for, and the phone draws the next turn itself"); }
+    if (a == AA_FAILED && __atomic_load_n(&turn_ours, __ATOMIC_ACQUIRE) && !turn_proven) { turn_refused = 1; LOGE("[session] it failed with version 4.3: from now on 1.6 is asked for, and the phone draws the next turn itself"); }
     if ((a == AA_ENDED || a == AA_FAILED) && __atomic_load_n(&aac_asked, __ATOMIC_ACQUIRE) && !aac_proven && got_to >= AA_DISCOVERY && got_to < AA_RUNNING && !aac_refused) { aac_refused = 1; LOGE("[session] it ended while the channels were being set up, with the music offered as AAC: as plain samples from now on, until the app is started again"); }
     got_to = a;
     if (a == AA_RUNNING) runs_at = GetTickCount();
@@ -139,7 +145,7 @@ static void on_event(void *c, int e, int a, int b, const char *t)
   case AA_EV_MAP:
     LOG("[session] the map %s", a ? "starts" : "stops");
     if (!map_ours) { map_start(a && g_set.map && !car_small_display()); break; }
-    if (map_over) break;
+    if (__atomic_load_n(&map_over, __ATOMIC_ACQUIRE)) break;
     map_quiet = a ? 0 : GetTickCount() | 1;            /* session_tick ends it: when a whole picture is asked for, it stops and starts at once */
     if (a) cluster_start(AA_MAP_W, AA_MAP_H, (AA_MAP_W - CLUSTER_W) / 2, 0, CLUSTER_W, CLUSTER_H);
     break;
@@ -179,20 +185,21 @@ static int identity_from(const wchar_t *dirp, const wchar_t *cert, const wchar_t
 }
 
 static volatile int identity_news = 1, built_in;
-void session_identity(void) { identity_news = 1; }
-int session_built_in(void) { return built_in; }
+void session_identity(void) { __atomic_store_n(&identity_news, 1, __ATOMIC_RELEASE); }
+int session_built_in(void) { return __atomic_load_n(&built_in, __ATOMIC_ACQUIRE); }
 int session_ready(void)                                /* only while there is no session, and always on the thread of usb.c */
 {
   static int state;
-  if (identity_news) {
-    identity_news = 0;
+  if (__atomic_exchange_n(&identity_news, 0, __ATOMIC_ACQ_REL)) {
     touch_stack(40);
-    state = ID_MISSING; built_in = 0;
+    state = ID_MISSING;
+    __atomic_store_n(&built_in, 0, __ATOMIC_RELEASE);
     if (core) {
       state = identity_from(g_data, L"user-cert.pem", L"user-key.pem");   /* your own, brought on a stick, comes first */
-      if (state == ID_MISSING) { state = identity_from(g_app, L"default-cert.pem", L"default-key.pem"); built_in = state == ID_GOOD; }
+      if (state == ID_MISSING) { state = identity_from(g_app, L"default-cert.pem", L"default-key.pem"); __atomic_store_n(&built_in, state == ID_GOOD, __ATOMIC_RELEASE); }
     }
-    LOG("[id] identity: %s", state == ID_GOOD ? (built_in ? "the built-in certificate is in use" : "your own certificate from the stick is in use")
+    int bi = __atomic_load_n(&built_in, __ATOMIC_ACQUIRE);
+    LOG("[id] identity: %s", state == ID_GOOD ? (bi ? "the built-in certificate is in use" : "your own certificate from the stick is in use")
         : state == ID_MISSING ? "none could be loaded, not even the built-in one" : "your certificate from the stick cannot be used, see above (take it off the stick to fall back to the built-in one)");
     lock_in(&ui_lk); ui.identity = state; lock_out(&ui_lk);
   }
@@ -278,8 +285,9 @@ void session_open(int wireless)
 {
   static aa_config c;
   int w, h, uw, uh, cx, cy, wide, ours_map, t_ours = 0, song = 0;
+  if (!core) return;
   touch_stack(40);
-  silent = 0;
+  __atomic_store_n(&silent, 0, __ATOMIC_RELEASE);
   shape(&w, &h, &uw, &uh);
   memset(&c, 0, sizeof c);
   c.width = w; c.height = h; c.fps = video_plane() ? 30 : g_set.fps;
@@ -296,7 +304,7 @@ void session_open(int wireless)
   c.map_dpi = g_set.map && g_set.display && !car_small_display() ? g_set.map_dpi : 0;
   wide = g_set.map == MAP_LIVE;
   c.map_w = wide ? AA_MAP_LIVE_W : AA_MAP_H;
-  c.map_theme = g_set.map_theme ? g_set.map_theme : (at_night ? 2 : 1);     /* 0: follow the app's Theme (day or night as the car, unless set by hand), like the big picture; 1/2 force it */
+  c.map_theme = g_set.map_theme ? g_set.map_theme : (__atomic_load_n(&at_night, __ATOMIC_ACQUIRE) ? 2 : 1);     /* 0: follow the app's Theme (day or night as the car, unless set by hand), like the big picture; 1/2 force it */
   wide = wide && c.map_dpi;
   ours_map = wide && old_unit();                       /* a 3.2 has the same map, and shows it with map.c and plane.c */
   c.map_ahead = ours_map ? 2 : wide ? 3 : 1;           /* the faster units take one more, and pass over what is late */
@@ -346,7 +354,7 @@ void session_open(int wireless)
     if (t_ours) { if (c.map_edge_top < card) c.map_edge_top = card; c.protocol = 43; }      /* the lowest that leaves the card out. From 5.0 on other things change as well */
     else if (c.protocol < 6) c.protocol = 6;           /* 1.1 knows nothing of displays; aasdk, which has their fields, asks for 1.6 */
   }
-  map_low = song ? 1 : g_set.map_song && wide ? -1 : 0;
+  __atomic_store_n(&map_low, song ? 1 : g_set.map_song && wide ? -1 : 0, __ATOMIC_RELEASE);
   c.map_touch = wide && g_set.live_touch;
   __atomic_store_n(&plain_why, 0, __ATOMIC_RELEASE);
   c.aac = wireless && g_set.wifi_aac && !aac_refused;
@@ -367,11 +375,18 @@ void session_open(int wireless)
   lock_in(&lk);
   by_air = wireless;
   used_w = uw; used_h = uh; crop_x = cx; crop_y = cy; part_h = uh * part / 10000 & ~1;
-  map_ours = ours_map; map_over = 0; map_quiet = 0; turn_ours = t_ours;
+  map_ours = ours_map; __atomic_store_n(&map_over, 0, __ATOMIC_RELEASE); map_quiet = 0; __atomic_store_n(&turn_ours, t_ours, __ATOMIC_RELEASE);
   __atomic_store_n(&map_pic, c.map_pic_w << 16 | c.map_pic_h, __ATOMIC_RELEASE);
   __atomic_store_n(&map_wide, wide, __ATOMIC_RELEASE);
-  pinch.on = c.map_touch; pinch.step = 0;
-  pinch.x = (c.map_pic_w ? c.map_pic_w : c.map_w) / 2; pinch.y = (c.map_edge_top + (c.map_pic_h ? c.map_pic_h : AA_MAP_H) - c.map_edge_y) / 2;
+  int mw = c.map_pic_w ? c.map_pic_w : c.map_w, mh = c.map_pic_h ? c.map_pic_h : AA_MAP_H;
+  pinch.on = c.map_touch; __atomic_store_n(&pinch.step, 0, __ATOMIC_RELEASE);
+  pinch.x = mw / 2; pinch.y = (c.map_edge_top + mh - c.map_edge_y) / 2;
+  if (pinch.y < 0) pinch.y = 0;
+  if (pinch.y >= mh) pinch.y = mh - 1;
+  int pfar = PINCH_FAR;
+  if (pfar > pinch.x - 8) pfar = pinch.x - 8;
+  if (pfar < 16) pfar = 16;
+  pinch.far = pfar; pinch.near = pfar / 2;
   started_at = stats_at = GetTickCount();
   memset(&before, 0, sizeof before);
   fingers_reset(uw);
@@ -379,24 +394,28 @@ void session_open(int wireless)
   aa_start(core, &c);
   if (car_small_display()) aa_map(core, 0);            /* it may have become known since the offer was made */
   aa_driving(core, restricted ? AA_DRIVE_RESTRICTED : AA_DRIVE_FREE);
-  aa_night(core, at_night);
-  if (placed) aa_location(core, place_lat, place_lon);
+  aa_night(core, __atomic_load_n(&at_night, __ATOMIC_ACQUIRE));
+  while (__atomic_exchange_n(&place_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+  int has_place = __atomic_load_n(&placed, __ATOMIC_ACQUIRE), lat = place_lat, lon = place_lon;
+  __atomic_store_n(&place_dirty, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+  if (has_place) aa_location(core, lat, lon);
   aa_video_focus(core, on_screen);
   if (g_set.small_layout) aa_layout(core, used_h - part_h);
   part_at = started_at; look = part_h < used_h ? 2 : 0;
   lock_out(&lk);
 }
 
-void session_feed(const u8 *p, u32 n) { lock_in(&lk); aa_feed(core, p, n); lock_out(&lk); }
-int session_out(u8 *p, int cap) { lock_in(&lk); int n = aa_next_out(core, p, cap); lock_out(&lk); return n; }
-void session_drop(const char *why) { lock_in(&lk); aa_drop(core, why); lock_out(&lk); }
+void session_feed(const u8 *p, u32 n) { if (!core) return; lock_in(&lk); aa_feed(core, p, n); lock_out(&lk); }
+int session_out(u8 *p, int cap) { if (!core) return 0; lock_in(&lk); int n = aa_next_out(core, p, cap); lock_out(&lk); return n; }
+void session_drop(const char *why) { if (!core) return; lock_in(&lk); aa_drop(core, why); lock_out(&lk); }
 void session_bye(void) { cluster_stop(); if (!core) return; lock_in(&lk); aa_bye(core); lock_out(&lk); }
 int session_crossed(void) { aa_counts c; if (!core) return 0; lock_in(&lk); aa_get_counts(core, &c); lock_out(&lk); return c.foreign != 0; }
-int session_stage(void) { return core ? aa_stage_of(core) : AA_IDLE; }
+int session_stage(void) { return __atomic_load_n(&cur_stage, __ATOMIC_ACQUIRE); }
 void session_video_done(int frames) { if (!core) return; lock_in(&lk); aa_video_done(core, frames); lock_out(&lk); }
 int session_map_size(int *w, int *h) { int v = __atomic_load_n(&map_pic, __ATOMIC_ACQUIRE); *w = v >> 16; *h = v & 0xFFFF; return v != 0; }
 int session_map_wide(void) { return __atomic_load_n(&map_wide, __ATOMIC_ACQUIRE); }
-void session_map_done(int frames) { lock_in(&lk); aa_map_done(core, frames); lock_out(&lk); }
+void session_map_done(int frames) { if (!core) return; lock_in(&lk); aa_map_done(core, frames); lock_out(&lk); }
 void session_map(int on)
 {
   if (!core) return;
@@ -405,13 +424,20 @@ void session_map(int on)
   if (!map_ours) { aa_map(core, on); map_start(on); }  /* the one on an IHU 3.0: session_tick */
   lock_out(&lk);
 }
-void session_map_again(void) { lock_in(&lk); if (!map_over) aa_map_again(core); lock_out(&lk); }
-void session_map_over(void) { lock_in(&lk); map_over = 1; aa_map(core, 0); lock_out(&lk); }
+void session_map_again(void) { if (!core) return; lock_in(&lk); if (!__atomic_load_n(&map_over, __ATOMIC_ACQUIRE)) aa_map_again(core); lock_out(&lk); }
+void session_map_over(void) { lock_in(&lk); __atomic_store_n(&map_over, 1, __ATOMIC_RELEASE); if (core) aa_map(core, 0); lock_out(&lk); }
 void session_audio_focus(int state, int by_itself) { if (state == AA_FOCUS_GAIN) dim_again(); if (!core) return; lock_in(&lk); aa_audio_focus(core, state, by_itself); lock_out(&lk); }
 void session_mic(const short *pcm, int samples) { if (!core) return; lock_in(&lk); aa_mic(core, pcm, samples); lock_out(&lk); }
 void session_driving(int r) { lock_in(&lk); restricted = r; if (core) aa_driving(core, r ? AA_DRIVE_RESTRICTED : AA_DRIVE_FREE); lock_out(&lk); }
-void session_night(int n) { lock_in(&lk); at_night = n; if (core) aa_night(core, n); lock_out(&lk); }      /* the live map keeps the theme that its phone was told at the connection, see map_theme there */
-void session_location(int lat, int lon) { lock_in(&lk); placed = 1; place_lat = lat; place_lon = lon; if (core) aa_location(core, lat, lon); lock_out(&lk); }
+void session_night(int n) { lock_in(&lk); __atomic_store_n(&at_night, n, __ATOMIC_RELEASE); if (core) aa_night(core, n); lock_out(&lk); }      /* the live map keeps the theme that its phone was told at the connection, see map_theme there */
+void session_location(int lat, int lon)
+{
+  while (__atomic_exchange_n(&place_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+  place_lat = lat; place_lon = lon;
+  __atomic_store_n(&placed, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&place_dirty, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+}
 void session_key(int code) { if (!core) return; lock_in(&lk); aa_key(core, code, 1); aa_key(core, code, 0); lock_out(&lk); }
 int session_voice(void) { if (!core) return 0; lock_in(&lk); int r = aa_voice(core); lock_out(&lk); return r; }
 void session_screen(int ours)
@@ -436,6 +462,7 @@ void session_part(int p)
 
 void session_video_again(void)                         /* a decoder that starts anew needs a whole picture: the phone sends one when it gets the screen */
 {
+  if (!core) return;
   lock_in(&lk);
   if (on_screen) { aa_video_focus(core, 0); aa_video_focus(core, 1); }
   lock_out(&lk);
@@ -476,13 +503,21 @@ void session_show(void)                                /* back, after the user h
 void session_tick(void)
 {
   u32 now = GetTickCount();
+  if (!core) return;
   lock_in(&lk);
+  if (__atomic_load_n(&place_dirty, __ATOMIC_ACQUIRE)) {
+    while (__atomic_exchange_n(&place_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+    int lat = place_lat, lon = place_lon;
+    __atomic_store_n(&place_dirty, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&place_lk, 0, __ATOMIC_RELEASE);
+    aa_location(core, lat, lon);
+  }
   aa_tick(core);
   if (look && now - part_at >= (look == 2 ? 1500 : 5000) && aa_stage_of(core) == AA_RUNNING) {      /* laid out anew, the phone leaves the hidden part black */
     int l = video_brightest(part_h + 12, used_h);
     if (l >= 0) { look--; LOG("[session] small view, %d of %d lines: the phone %s (brightest point below: %d)", part_h, used_h, l < 24 ? "has laid itself out for it" : "still draws below it", l); }
   }
-  if (map_ours && !map_over && (g_set.map != MAP_LIVE || !g_set.display)) { LOG("[session] the driver display's map is switched off"); map_over = 1; cluster_stop(); aa_map(core, 0); }
+  if (map_ours && !__atomic_load_n(&map_over, __ATOMIC_ACQUIRE) && (g_set.map != MAP_LIVE || !g_set.display)) { LOG("[session] the driver display's map is switched off"); __atomic_store_n(&map_over, 1, __ATOMIC_RELEASE); cluster_stop(); aa_map(core, 0); }
   if (__atomic_load_n(&aac_asked, __ATOMIC_ACQUIRE) && !aac_proven && !__atomic_load_n(&plain_why, __ATOMIC_ACQUIRE) && aa_stage_of(core) == AA_RUNNING) {
     aa_counts c;
     aa_get_counts(core, &c);
@@ -549,34 +584,35 @@ void session_touch(int kind, int id, int x, int y)
 }
 /* A test: does the phone's map on the driver display answer to fingers? Android Auto brings them there by their place; whether Google Maps listens was not to be seen in its program. One pinch
  * is two fingers level with each other, 120 points apart and then 240, or the other way round: a step in each beat, some 0.3 s in all. They rest before they go, so that nothing is flung. */
-enum { PINCH_NEAR = 60, PINCH_FAR = 120, PINCH_MOVES = 10, PINCH_REST = 3 };
 void session_map_pinch(int in)
 {
   lock_in(&lk);
-  int can = core && pinch.on && !map_over && session_stage() == AA_RUNNING;
-  if (can && !pinch.step) { pinch.in = in; pinch.step = 1; }
+  int can = core && pinch.on && !__atomic_load_n(&map_over, __ATOMIC_ACQUIRE) && session_stage() == AA_RUNNING;
+  if (can && !__atomic_load_n(&pinch.step, __ATOMIC_ACQUIRE)) { pinch.in = in; __atomic_store_n(&pinch.step, 1, __ATOMIC_RELEASE); }
   lock_out(&lk);
   LOG("[map] a pinch to zoom %s: %s", in ? "in" : "out", can ? "it is sent" : "there is no live map that takes fingers");
 }
 static void pinch_tick(void)
 {
+  if (!core) return;
   lock_in(&lk);
-  int n = pinch.step, moved = n - 2 < 0 ? 0 : n - 2 > PINCH_MOVES ? PINCH_MOVES : n - 2, far = (PINCH_FAR - PINCH_NEAR) * moved / PINCH_MOVES;
-  int d = pinch.in ? PINCH_NEAR + far : PINCH_FAR - far;
-  aa_point p[2] = { { 0, pinch.x - d, pinch.y }, { 1, pinch.x + d, pinch.y } };
+  int n = __atomic_load_n(&pinch.step, __ATOMIC_ACQUIRE);
   if (!n) { lock_out(&lk); return; }
-  if (session_stage() != AA_RUNNING) { pinch.step = 0; lock_out(&lk); return; }
-  pinch.step++;
+  if (session_stage() != AA_RUNNING || !pinch.on || __atomic_load_n(&map_over, __ATOMIC_ACQUIRE)) { __atomic_store_n(&pinch.step, 0, __ATOMIC_RELEASE); lock_out(&lk); return; }
+  int moved = n - 2 < 0 ? 0 : n - 2 > PINCH_MOVES ? PINCH_MOVES : n - 2, far = (pinch.far - pinch.near) * moved / PINCH_MOVES;
+  int d = pinch.in ? pinch.near + far : pinch.far - far;
+  aa_point p[2] = { { 0, pinch.x - d, pinch.y }, { 1, pinch.x + d, pinch.y } };
+  __atomic_store_n(&pinch.step, n + 1, __ATOMIC_RELEASE);
   if (n == 1) aa_map_touch(core, AA_DOWN, 0, p, 1);
   else if (n == 2) aa_map_touch(core, AA_DOWN_MORE, 1, p, 2);
   else if (n <= 2 + PINCH_MOVES + PINCH_REST) aa_map_touch(core, AA_MOVE, 0, p, 2);
   else if (n == 3 + PINCH_MOVES + PINCH_REST) aa_map_touch(core, AA_UP_ONE, 1, p, 2);
-  else { aa_map_touch(core, AA_UP, 0, p, 1); pinch.step = 0; }
+  else { aa_map_touch(core, AA_UP, 0, p, 1); __atomic_store_n(&pinch.step, 0, __ATOMIC_RELEASE); }
   lock_out(&lk);
 }
 void session_touch_tick(void)                          /* fifty times a second: a finger that went is told after a moment, see fingers.h */
 {
-  if (core && pinch.step) pinch_tick();
+  if (core && __atomic_load_n(&pinch.step, __ATOMIC_ACQUIRE)) pinch_tick();
   if (!core || !fingers_down()) return;
   lock_in(&lk);
   if (session_stage() == AA_RUNNING) fingers_tick(GetTickCount(), tell_phone, 0); else fingers_let_go(0, 0);

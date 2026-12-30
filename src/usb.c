@@ -614,7 +614,7 @@ static DWORD reader(void *unused)
     else if (tries < 2) {
       /* the car's own app does this by itself, usually within three seconds; two resets at once would only disturb each other */
       car_processes(0);
-      if (car_stock_app && GetTickCount() - since < 4000) ui_link(0, "Phone found", "Giving the car a moment to switch it over ...");
+      if (__atomic_load_n(&car_stock_app, __ATOMIC_ACQUIRE) && GetTickCount() - since < 4000) ui_link(0, "Phone found", "Giving the car a moment to switch it over ...");
       else { tries++; if (!put_into_accessory_mode(&before)) since = GetTickCount(); }
     } else ui_link(0, "The phone does not switch to Android Auto", is_mute(before.serial) ? HINT " Otherwise unlock the phone, or try another cable." : "Unlock it, allow Android Auto, and try another cable. Then press Try again.");
     Sleep(250);
