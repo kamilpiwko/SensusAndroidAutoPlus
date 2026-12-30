@@ -266,13 +266,14 @@ static DWORD hud_thread(void *unused)
   static ui_state u;
   static hud_turn t;
   int kind = -1, loaded = 0, mark_cleared = 0;
-  u32 before = 0, beat = 0, still = 0, since = 0, shown = 0, good = 0;
+  u32 before = 0, beat = 0, still = 0, since = 0, shown = 0, good = 0, checks = 0;
   (void)unused;
   for (u32 i = 0; ; i++, Sleep(200)) {
     session_ui(&u);
     if (!loaded) {
       if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) { __atomic_store_n(&state, 2, __ATOMIC_RELEASE); return 0; }
-      if (!g_set.hud_guidance || u.stage != AA_RUNNING || !u.guiding || i % 10) continue;
+      if (!g_set.hud_guidance || u.stage != AA_RUNNING || !u.guiding || i % (checks < 15 ? 10 : 150)) continue;
+      checks++;
       int k = fitted();
       if (k != kind) { kind = k; LOG("[hud] the car says head-up display %d%s", k, k == 2 || k == 4 || k == 5 ? "" : ": it has none, and nothing is touched"); }
       if (k != 2 && k != 4 && k != 5) continue;

@@ -36,6 +36,7 @@ static volatile int asked, wanted;                     /* asked: counts video_st
 static lock lk;
 static HANDLE work, room, state_event, filled_event;
 volatile unsigned video_pictures;
+volatile unsigned video_kept;
 
 /* ---- the queue from the core ---- */
 #define SLOTS 24
@@ -619,6 +620,7 @@ static void keep_from(const u8 *y, const u8 *uv, u32 row, void *(*copy)(void *, 
   if (!follows) rows_from = seq_now;
   lock_out(&lk);
   video_pictures++;
+  __atomic_add_fetch(&video_kept, 1, __ATOMIC_RELEASE);
   t = GetTickCount() - t;
   if (t > most) most = t;
   sum += t;
@@ -710,7 +712,13 @@ static DWORD taker(void *unused)
           lag_now.out = GetTickCount();
         }
       }
-      int newer = picture_mode && out_got != out_put;   /* another has come out already: this one would only be shown late */
+      int newer = 0;                                   /* another has come out already: this one would only be shown late */
+      if (picture_mode) {
+        for (u32 k = out_got; k != out_put; k++) {
+          omx_buffer *nb = out_full[k % 64];
+          if (nb && nb->filled) { newer = 1; break; }
+        }
+      }
       lock_out(&lk);
       if (!b) break;
       if (!d) continue;

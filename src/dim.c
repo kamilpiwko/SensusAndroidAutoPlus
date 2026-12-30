@@ -103,26 +103,48 @@ void dim_again(void) { __atomic_store_n(&again, 1, __ATOMIC_RELEASE); }         
 static void le(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
 
 /* the unit's Qt reads a picture */
-static struct { void *(*make)(void *); void (*drop)(void *); int (*load)(void *, const u8 *, int, const char *), (*width)(const void *), (*height)(const void *); u32 (*pixel)(const void *, int, int); } qt;
-typedef struct { u32 image[16]; int w, h; } source;    /* a QImage has 12 bytes */
+static struct {
+  void *(*make)(void *); void (*drop)(void *); int (*load)(void *, const u8 *, int, const char *), (*width)(const void *), (*height)(const void *); u32 (*pixel)(const void *, int, int);
+  int (*format)(const void *), (*bpl)(const void *); const u8 *(*bits)(const void *);
+} qt;
+typedef struct { u32 image[16]; int w, h, bpl; const u8 *bits; } source;    /* a QImage has 12 bytes */
 
 static int source_open(source *s, const u8 *p, u32 n)  /* 1: it can be read, and source_close is due */
 {
-  static HANDLE gui;
-  if (!gui) {
-    HANDLE g = dll_load("Qt5Gui.dll");
-    qt.make = dll_function(g, "??0QImage@@QAA@XZ");
-    qt.drop = dll_function(g, "??1QImage@@UAA@XZ");
-    qt.load = dll_function(g, "?loadFromData@QImage@@QAA_NPBEHPBD@Z");
-    qt.width = dll_function(g, "?width@QImage@@QBAHXZ"); qt.height = dll_function(g, "?height@QImage@@QBAHXZ");
-    qt.pixel = dll_function(g, "?pixel@QImage@@QBAIHH@Z");
-    gui = g;                                           /* last: covers and lanes may come from two threads */
+  static volatile int qt_ready, qt_at_it;
+  if (!__atomic_load_n(&qt_ready, __ATOMIC_ACQUIRE)) {
+    while (__atomic_exchange_n(&qt_at_it, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+    if (!__atomic_load_n(&qt_ready, __ATOMIC_ACQUIRE)) {
+      HANDLE g = dll_load("Qt5Gui.dll");
+      qt.make = dll_function(g, "??0QImage@@QAA@XZ");
+      qt.drop = dll_function(g, "??1QImage@@UAA@XZ");
+      qt.load = dll_function(g, "?loadFromData@QImage@@QAA_NPBEHPBD@Z");
+      qt.width = dll_function(g, "?width@QImage@@QBAHXZ"); qt.height = dll_function(g, "?height@QImage@@QBAHXZ");
+      qt.pixel = dll_function(g, "?pixel@QImage@@QBAIHH@Z");
+      if (g) {
+        qt.format = GetProcAddressW(g, L"?format@QImage@@QBA?AW4Format@1@XZ");
+        qt.bits = GetProcAddressW(g, L"?constBits@QImage@@QBAPBEXZ");
+        qt.bpl = GetProcAddressW(g, L"?bytesPerLine@QImage@@QBAHXZ");
+      }
+      __atomic_store_n(&qt_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&qt_at_it, 0, __ATOMIC_RELEASE);
   }
-  s->w = s->h = 0;
+  s->w = s->h = s->bpl = 0; s->bits = 0;
   if (!qt.make || !qt.drop || !qt.load || !qt.width || !qt.height || !qt.pixel) return 0;
   qt.make(s->image);
   if (qt.load(s->image, p, (int)n, 0) & 0xFF) { s->w = qt.width(s->image); s->h = qt.height(s->image); }
-  if (s->w > 0 && s->h > 0 && s->w <= 4096 && s->h <= 4096) return 1;
+  if (s->w > 0 && s->h > 0 && s->w <= 4096 && s->h <= 4096) {
+    if (qt.format && qt.bits && qt.bpl) {
+      int f = qt.format(s->image);
+      if (f == 4 || f == 5) {                          /* RGB32 / ARGB32: little-endian B, G, R, A */
+        const u8 *b = qt.bits(s->image);
+        int bpl = qt.bpl(s->image);
+        if (b && bpl >= s->w * 4) { s->bits = b; s->bpl = bpl; }
+      }
+    }
+    return 1;
+  }
   qt.drop(s->image);
   return 0;
 }
@@ -131,8 +153,14 @@ static u32 source_mean(const source *s, int x, int y, int side)      /* the poin
 {
   u32 r = 0, g = 0, b = 0;
   for (int k = 0; k < 4; k++) {
-    u32 c = qt.pixel(s->image, (x * 2 + k % 2) * s->w / (side * 2), (y * 2 + k / 2) * s->h / (side * 2));
-    r += c >> 16 & 255; g += c >> 8 & 255; b += c & 255;
+    int px = (x * 2 + k % 2) * s->w / (side * 2), py = (y * 2 + k / 2) * s->h / (side * 2);
+    if (s->bits) {
+      const u8 *q = s->bits + (u32)py * (u32)s->bpl + (u32)px * 4;
+      b += q[0]; g += q[1]; r += q[2];
+    } else {
+      u32 c = qt.pixel(s->image, px, py);
+      r += c >> 16 & 255; g += c >> 8 & 255; b += c & 255;
+    }
   }
   return r / 4 << 16 | g / 4 << 8 | b / 4;
 }

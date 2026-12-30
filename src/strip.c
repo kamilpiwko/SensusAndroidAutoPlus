@@ -64,7 +64,7 @@ static const letter *find(const font *f, u32 c, const u8 **shade)      /* and wh
   const letter *l = in(f, c);
   *shade = f->shade;
   if (l) return l;
-  if (f == &road_font && c >= 0x80) {
+  if (f == &road_font && c >= 0x2020 && c <= 0xFFE5 && !(c >= 0xAC00 && c <= 0xD7AF)) {
     read_ja();
     if ((l = in(&ja, c))) { *shade = ja.shade; return l; }
   }

@@ -23,7 +23,8 @@ static const int channels[AA_STREAMS] = { 2, 1, 1 };
 static const u32 rates[AA_STREAMS] = { 48000, 16000, 16000 };
 static const char *const names[AA_STREAMS] = { "music", "directions", "voice" };
 static lock lk, aac_lk, qvi_lk, focus_lk;
-static HANDLE wake;
+static HANDLE wake, voice_wake;
+static void voice_wait(DWORD ms) { if (voice_wake) WaitForSingleObject(voice_wake, ms); else Sleep(ms); }
 static volatile int ready, owner_ready;
 static inline u32 ring_in(const ring *r) { return __atomic_load_n(&r->in, __ATOMIC_ACQUIRE); }
 static inline void ring_set_out(ring *r, u32 v) { __atomic_store_n(&r->out, v, __ATOMIC_RELEASE); }
@@ -50,6 +51,7 @@ void sound_data(int stream, const u8 *p, u32 n)
   }
   lock_out(&lk);
   if (wake) SetEvent(wake);
+  if ((stream == AA_GUIDANCE || stream == AA_SPEECH) && voice_wake) SetEvent(voice_wake);
 }
 
 /* ---- the music as AAC: copied under aac_lk off session.lk, decoded on sound_thread ---- */
@@ -254,7 +256,7 @@ static int find_owner(void)
   return heard;
 }
 
-void sound_mic(int on) { __atomic_store_n(&mic_on, on != 0, __ATOMIC_RELEASE); }
+void sound_mic(int on) { __atomic_store_n(&mic_on, on != 0, __ATOMIC_RELEASE); if (on && voice_wake) SetEvent(voice_wake); }
 
 DWORD sound_device(int type, const char *what)
 {
@@ -384,7 +386,7 @@ static void wishes(void)
   lock_in(&focus_lk);
   do_quiet = quiet_req;
   quiet_req = 0;
-  if (do_quiet) __atomic_store_n(&quiet, 0, __ATOMIC_RELEASE);
+  if (do_quiet) { __atomic_store_n(&quiet, 0, __ATOMIC_RELEASE); if (voice_wake) SetEvent(voice_wake); }
   has_wish = wish_new;
   w = wish;
   wish_new = 0;
@@ -524,6 +526,7 @@ static DWORD sound_thread(void *unused)
   if (!asks) LOGE("[sound] nobody to ask for the car's sound: there will be none");
   else for (int i = 0; i < 6; i++) sound_device(i, "type");
   __atomic_store_n(&ready, asks && w_open && w_close && w_prepare && w_write, __ATOMIC_RELEASE);
+  if (voice_wake) SetEvent(voice_wake);
   for (;;) {
     if (wake) WaitForSingleObject(wake, 100); else Sleep(100);
     if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
@@ -602,14 +605,14 @@ static DWORD voice_thread(void *unused)
     if ((!on || v_stopping) && way != V_OWN && way != V_WAITING) {
       if (way != V_MIX) voice_set(V_MIX);
       if (v_stopping) return 0;
-      Sleep(200);
+      voice_wait(250);
       continue;
     }
     if (speaking()) talked = now;
     int q_pend = v_quiet || __atomic_load_n(&quiet, __ATOMIC_ACQUIRE);
-    if (way == V_MIX) { if (!q_pend && now - talked > 1500) voice_set(V_IDLE); Sleep(20); continue; }      /* that prompt is over: the next one is asked for again */
+    if (way == V_MIX) { if (!q_pend && now - talked > 1500) voice_set(V_IDLE); voice_wait(100); continue; }      /* that prompt is over: the next one is asked for again */
     if (way == V_IDLE) {
-      if (q_pend || now != talked) { Sleep(10); continue; }
+      if (q_pend || now != talked) { voice_wait(200); continue; }
       if (__atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !guide_ask()) { voice_set(V_MIX); continue; }
       asked = now; voice_set(V_WAITING);
       continue;
@@ -636,12 +639,12 @@ static DWORD voice_thread(void *unused)
       if (r || now - asked > 800) {
         LOG("[sound] the car's source for directions: %s. This prompt is mixed into the music, and it is not asked for again for half a minute", r == 1 ? "its wave device does not open" : r == 2 ? "refused, or the phone listens" : "no answer in 800 ms");
         guide_refused(); guide_give_back(); voice_set(V_MIX);
-      } else Sleep(5);
+      } else voice_wait(10);
       continue;
     }
     /* V_OWN */
-    int all = 1, k = -1, any = 0, stop = v_stopping || v_quiet || __atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !__atomic_load_n(&ready, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < V_BUFFERS; i++) { if (__atomic_load_n(&v_header[i].flags, __ATOMIC_ACQUIRE) & DONE) { if (k < 0) k = i; } else all = 0; }
+    int all = 1, k = -1, any = 0, more_free = 0, stop = v_stopping || v_quiet || __atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !__atomic_load_n(&ready, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < V_BUFFERS; i++) { if (__atomic_load_n(&v_header[i].flags, __ATOMIC_ACQUIRE) & DONE) { if (k < 0) k = i; else more_free = 1; } else all = 0; }
     if (k >= 0 && !stop) {
       memset(mix, 0, sizeof mix);
       lock_in(&voice_lk); any = add(AA_GUIDANCE, mix, V_FRAMES, 16000, voice_level()) | add(AA_SPEECH, mix, V_FRAMES, 16000, voice_level()); lock_out(&voice_lk);
@@ -661,12 +664,12 @@ static DWORD voice_thread(void *unused)
       if (v_stopping) return 0;
       continue;
     }
-    Sleep(any ? 2 : 8);
+    if (!(any && more_free)) voice_wait(any ? 5 : 15);
   }
 }
 
 void sound_focus(int w) { lock_in(&focus_lk); wish = w; wish_new = 1; lock_out(&focus_lk); if (wake) SetEvent(wake); }
-void sound_quiet(void) { __atomic_fetch_add(&aac_epoch, 1, __ATOMIC_RELEASE); lock_in(&focus_lk); quiet_req = 1; wish_new = 0; __atomic_store_n(&quiet, 1, __ATOMIC_RELEASE); lock_out(&focus_lk); __atomic_store_n(&voice_quiet, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
+void sound_quiet(void) { __atomic_fetch_add(&aac_epoch, 1, __ATOMIC_RELEASE); lock_in(&focus_lk); quiet_req = 1; wish_new = 0; __atomic_store_n(&quiet, 1, __ATOMIC_RELEASE); lock_out(&focus_lk); __atomic_store_n(&voice_quiet, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); if (voice_wake) SetEvent(voice_wake); }
 void sound_end(void)
 {
   __atomic_store_n(&voice_stop, 1, __ATOMIC_RELEASE);
@@ -682,6 +685,8 @@ void sound_start(void)
   lock_init(&lk); lock_init(&aac_lk); lock_init(&qvi_lk); lock_init(&focus_lk); lock_init(&voice_lk);
   wake = CreateEventW(0, 0, 0, 0);
   if (!wake) LOGE("[sound] no wake event");
+  voice_wake = CreateEventW(0, 0, 0, 0);
+  if (!voice_wake) LOGE("[sound] no voice wake event");
   thread_start("sound", sound_thread, 0, 0, 235);
   voice_th = thread_start("voice", voice_thread, 0, 0, 235);
 }

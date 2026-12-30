@@ -148,13 +148,17 @@ static void take_from_car(void)
 
 static DWORD keeper(void *unused)
 {
-  int was_on = -1, with_view = 0, first = 1;
-  u32 kept = 0, tried = 0;
+  int was_on = -1, with_view = 0, first = 1, set_read = 0;
+  u32 kept = 0, tried = 0, set_at = 0;
   (void)unused;
   while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
     u32 ra = __atomic_load_n(&reset_at, __ATOMIC_ACQUIRE);
     if (ra && GetTickCount() - ra > 60000) { __atomic_store_n(&reset_at, 0, __ATOMIC_RELEASE); mark(0); }
-    if (!connected()) { if (held) ResetEvent(held); settings_read(); }     /* no phone: what is set counts for the next one */
+    if (!connected()) {                                /* no phone: what is set counts for the next one */
+      if (held) ResetEvent(held);
+      u32 now = GetTickCount();
+      if (!set_read || now - set_at >= 1000) { settings_read(); set_read = 1; set_at = now; }
+    }
     int on = wanted();
     if (on != was_on) { was_on = on; say("the car's own Android Auto is %s (take_over %d, from_car_start %d, IHU 3.0: %d)", on ? "kept from the phone while the app is closed" : "left alone", take_over, from_car_start, unit_30()); }
     if (!on) { sleep_stop(1000); continue; }

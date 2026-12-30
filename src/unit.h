@@ -185,6 +185,7 @@ void video_end(u32 ms);                                /* the app is leaving: st
 void video_check(void);                                /* at the start: did the last run end while the decoder was being opened? Then it is left alone */
 void video_dare(void);                                 /* until the user wants it all the same */
 extern volatile unsigned video_pictures;               /* how many have been decoded */
+extern volatile unsigned video_kept;                   /* how many have been written to picture[] for the window */
 /* the newest picture: planes of w x h bytes and w/2 x h/2 pairs; 0: none. Drawing thread only; it stays valid until the next call. */
 const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh);
 void video_touched(void); void video_drawn(u32 from, u32 to); void video_swapped(void);      /* how long a picture is on its way, for the log: see video.c */

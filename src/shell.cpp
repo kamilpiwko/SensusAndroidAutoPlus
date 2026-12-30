@@ -357,12 +357,13 @@ private:
    * and sixty of them a second can be shown. The beat of 20 ms, a coarse one, let through fifty at best */
   void onPicture()
   {
-    if (!changing && allowed && shown == 1 && seen != video_pictures) { seen = video_pictures; view->quickWindow()->update(); }
+    unsigned kept = __atomic_load_n(&video_kept, __ATOMIC_ACQUIRE);
+    if (!changing && allowed && shown == 1 && !video_plane() && seen != kept) { seen = kept; view->quickWindow()->update(); }
   }
   void onBeat()
   {
     if (save_pending) { save_pending = false; settings_save(); }
-    bool fast = !changing && allowed && shown == 1;
+    bool fast = !changing && allowed && shown == 1 && !video_plane();
     if (fast && !quick) quick = startTimer(5, Qt::PreciseTimer);
     else if (!fast && quick) { killTimer(quick); quick = 0; }
     onPicture();

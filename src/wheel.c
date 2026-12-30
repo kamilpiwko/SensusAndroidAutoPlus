@@ -69,6 +69,7 @@ static DWORD wheel_thread(void *unused)
   const volatile u32 *info = 0, *call = 0;
   HANDLE hi = 0, hc = 0;
   int id = -1, told = 0, listed = 0;
+  const int is30 = old_unit();
   u32 type = 9, before = 9, down = 0, seen = 0, same = 0, last = 0, calls = 0, word = NO_WORD, word_before = NO_WORD, words = 0;
   (void)unused;
   Sleep(2000);
@@ -94,7 +95,7 @@ static DWORD wheel_thread(void *unused)
     if (f != last && calls < 80) { calls++; LOGD("[wheel] the car calls %x", f); }     /* which calls come at all: only their numbers */
     last = f;
     u32 w = f == SCREEN_CALL ? call[5] : NO_WORD;      /* read twice the same, as the button below: but this one is not waited for any longer */
-    if (old_unit() && w == word_before && w != word) {
+    if (is30 && w == word_before && w != word) {
       word = w;
       if (w != NO_WORD) {
         if (words++ < 400) LOG("[wheel] the car calls %x, value %u, words %x %x %x", f, w, call[1], call[2], call[3]);

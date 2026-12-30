@@ -234,7 +234,7 @@ void map_start(int start)                              /* a stream begins or end
   if (start && !work) {
     lock_init(&lk);
     work = CreateEventW(0, 0, 0, 0);
-    if (!work || !thread_start("map", map_thread, 0, 256 * 1024, 251)) {
+    if (!work || !thread_start("map", map_thread, 0, 256 * 1024, 252)) {
       if (work) { CloseHandle(work); work = 0; }
       return;
     }
