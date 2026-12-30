@@ -370,6 +370,7 @@ static void wishes(void)
     for (int i = 0; i < AA_STREAMS; i++) { ring_set_out(&rings[i], ring_in(&rings[i])); rings[i].playing = rings[i].on = 0; rings[i].dry = 0; }
   }
   if (!info_is_ours()) info_release_pending = 0;
+  if (!sound_is_ours()) speech_open = speech_held = 0;
   if (told_state == AA_FOCUS_GAIN && !sound_is_ours()) { LOG("[sound] another source has the car's sound now"); answer(AA_FOCUS_LOSS, 1); }
   if (__atomic_exchange_n(&returned, 0, __ATOMIC_ACQUIRE)) { if (music_wanted && sound_is_ours()) { LOG("[sound] the car's sound is ours again"); answer(AA_FOCUS_GAIN, 1); } }
   if (!__atomic_exchange_n(&wish_new, 0, __ATOMIC_ACQUIRE)) return;
@@ -472,6 +473,7 @@ static int play_on(int music)
                                        rings[1].holes + rings[2].holes, rings[1].hole_ms + rings[2].hole_ms, waiting(0), waiting(1), waiting(2));
   }
 done:
+  if (music && !sound_is_ours()) speech_open = speech_held = 0;
   if (w_reset) w_reset(out);
   if (w_unprepare) for (int i = 0; i < BUFFERS; i++) w_unprepare(out, &header[i], sizeof header[i]);
   LOG("[sound] waveOutClose: %d, %u ms were played; holes so far: music %u (%u ms), speech %u (%u ms)", w_close(out), written * 10, rings[0].holes, rings[0].hole_ms, rings[1].holes + rings[2].holes, rings[1].hole_ms + rings[2].hole_ms);
