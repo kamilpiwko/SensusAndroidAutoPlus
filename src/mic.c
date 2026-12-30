@@ -21,52 +21,66 @@ static int (*w_open)(HANDLE *, UINT, const wave_format *, DWORD, DWORD, DWORD);
 static int (*w_prepare)(HANDLE, wave_header *, UINT), (*w_unprepare)(HANDLE, wave_header *, UINT), (*w_add)(HANDLE, wave_header *, UINT);
 static int (*w_start)(HANDLE), (*w_reset)(HANDLE), (*w_close)(HANDLE);
 
-static void silence(u32 ms)                            /* 0: as long as the phone listens */
+static void silence(u32 ms, int watch_on)              /* 0: as long as the phone listens */
 {
   static const short none[SAMPLES];
   u32 t0 = GetTickCount();
-  while (wanted && (!ms || GetTickCount() - t0 < ms)) { session_mic(none, SAMPLES); Sleep(SAMPLES / 16); }
+  while (__atomic_load_n(&wanted, __ATOMIC_ACQUIRE) && (!ms || GetTickCount() - t0 < ms)) {
+    if (!ms && watch_on && __atomic_load_n(&g_set.mic, __ATOMIC_ACQUIRE)) break;
+    session_mic(none, SAMPLES);
+    Sleep(SAMPLES / 16);
+  }
 }
 
 /* 1: until the phone has heard enough, or it was switched off; 0: it does not open, or has stopped */
-static int listen(void)
+static int listen(DWORD device)
 {
   HANDLE in = 0;
   wave_format f = { 1, 1, 16000, 32000, 2, 16, 0 };
   u32 sent = 0, t0 = GetTickCount(), last = t0;
-  int e, peak = 0, good = 1;
-  DWORD device = sound_device(0, "the microphone");
+  int e, peak = 0, good = 1, prep = 0, added = 0;
   e = w_open(&in, device, &f, 0, 0, 0);
   LOG("[mic] waveInOpen, device %d: %d (0 is good)", (int)device, e);
   if (e && device != 0xFFFFFFFFu) { e = w_open(&in, 0xFFFFFFFFu, &f, 0, 0, 0); LOG("[mic] waveInOpen, any device: %d", e); }
   if (e) return 0;
+  sound_mic(1);
   for (int i = 0; i < BUFFERS; i++) {
     memset(&header[i], 0, sizeof header[i]);
     header[i].data = (char *)samples[i]; header[i].length = SAMPLES * 2;
-    int a = w_prepare(in, &header[i], sizeof header[i]), b = w_add(in, &header[i], sizeof header[i]);
-    if (a || b) LOGE("[mic] buffer %d: %d %d", i, a, b);
+    int a = w_prepare(in, &header[i], sizeof header[i]);
+    if (a) { LOGE("[mic] buffer %d prepare: %d", i, a); good = 0; break; }
+    prep++;
+    int b = w_add(in, &header[i], sizeof header[i]);
+    if (b) { LOGE("[mic] buffer %d add: %d", i, b); good = 0; break; }
+    added++;
   }
-  e = w_start(in);
-  LOGD("[mic] waveInStart: %d", e);
-  for (int i = 0; wanted && g_set.mic; ) {
-    if (!(*(volatile DWORD *)&header[i].flags & DONE)) {
-      if (GetTickCount() - last > 1000) { LOGE("[mic] nothing has come from it for a second"); good = 0; break; }
-      Sleep(5);
-      continue;
+  if (good) {
+    e = w_start(in);
+    LOGD("[mic] waveInStart: %d", e);
+    if (e) good = 0;
+  }
+  if (good) {
+    for (int i = 0; __atomic_load_n(&wanted, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_set.mic, __ATOMIC_ACQUIRE); ) {
+      if (!(__atomic_load_n(&header[i].flags, __ATOMIC_ACQUIRE) & DONE)) {
+        if (GetTickCount() - last > 1000) { LOGE("[mic] nothing has come from it for a second"); good = 0; break; }
+        Sleep(5);
+        continue;
+      }
+      last = GetTickCount();
+      int n = (int)(header[i].recorded / 2);
+      if (n > SAMPLES) n = SAMPLES;
+      for (int k = 0; k < n; k += 7) { int v = samples[i][k]; if (v < 0) v = -v; if (v > peak) peak = v; }
+      if (n) session_mic(samples[i], n);
+      sent += (u32)n;
+      header[i].flags &= ~(DWORD)DONE; header[i].recorded = 0;
+      if ((e = w_add(in, &header[i], sizeof header[i]))) { LOGE("[mic] waveInAddBuffer: %d", e); good = 0; break; }
+      i = (i + 1) % BUFFERS;
     }
-    last = GetTickCount();
-    int n = (int)(header[i].recorded / 2);
-    if (n > SAMPLES) n = SAMPLES;
-    for (int k = 0; k < n; k += 7) { int v = samples[i][k]; if (v < 0) v = -v; if (v > peak) peak = v; }
-    if (n) session_mic(samples[i], n);
-    sent += (u32)n;
-    header[i].flags &= ~(DWORD)DONE; header[i].recorded = 0;
-    if ((e = w_add(in, &header[i], sizeof header[i]))) { LOGE("[mic] waveInAddBuffer: %d", e); good = 0; break; }
-    i = (i + 1) % BUFFERS;
   }
-  w_reset(in);
-  for (int i = 0; i < BUFFERS; i++) w_unprepare(in, &header[i], sizeof header[i]);
+  if (added > 0) w_reset(in);
+  for (int i = 0; i < prep; i++) w_unprepare(in, &header[i], sizeof header[i]);
   w_close(in);
+  sound_mic(0);
   LOG("[mic] closed: %u samples in %u ms, the loudest %d of 32767", sent, GetTickCount() - t0, peak);
   return good;
 }
@@ -80,14 +94,18 @@ static DWORD mic_thread(void *unused)
   w_add = dll_function(dll, "waveInAddBuffer"); w_start = dll_function(dll, "waveInStart"); w_reset = dll_function(dll, "waveInReset");
   int can = w_open && w_close && w_prepare && w_unprepare && w_add && w_start && w_reset;
   for (;;) {
-    WaitForSingleObject(wake, 1000);
-    if (!wanted) continue;
-    if (!can || !g_set.mic) { LOG("[mic] the phone gets silence: %s", can ? "it is switched off" : "the unit has none that we know"); silence(0); continue; }
-    sound_mic(1);
-    while (wanted && g_set.mic && !listen()) { LOG("[mic] opened again in half a second, silence for the phone until then"); silence(500); }
-    sound_mic(0);
+    if (!__atomic_load_n(&wanted, __ATOMIC_ACQUIRE)) { WaitForSingleObject(wake, 1000); continue; }
+    if (!can || !__atomic_load_n(&g_set.mic, __ATOMIC_ACQUIRE)) { LOG("[mic] the phone gets silence: %s", can ? "it is switched off" : "the unit has none that we know"); silence(0, can); continue; }
+    DWORD dev = sound_device(0, "the microphone");
+    int tries = 0;
+    while (__atomic_load_n(&wanted, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_set.mic, __ATOMIC_ACQUIRE) && !listen(dev)) {
+      u32 wait = ++tries <= 6 ? 500 : 2000;
+      LOG("[mic] opened again in %u ms, silence for the phone until then", wait);
+      silence(wait, 0);
+      if (dev == 0xFFFFFFFFu) dev = sound_device(0, "the microphone");
+    }
   }
   return 0;
 }
-void mic_open(int on) { if (!!on == wanted) return; wanted = !!on; LOG("[mic] the phone %s the microphone", on ? "wants" : "no longer wants"); SetEvent(wake); }
-void mic_start(void) { wake = CreateEventW(0, 0, 0, 0); thread_start("microphone", mic_thread, 0, 0, 240); }
+void mic_open(int on) { int v = !!on; if (__atomic_exchange_n(&wanted, v, __ATOMIC_ACQ_REL) == v) return; LOG("[mic] the phone %s the microphone", on ? "wants" : "no longer wants"); if (wake) SetEvent(wake); }
+void mic_start(void) { wake = CreateEventW(0, 0, 0, 0); if (!wake) { LOGE("[mic] no wake event: microphone disabled"); return; } thread_start("microphone", mic_thread, 0, 0, 240); }

@@ -36,7 +36,7 @@ static const char *message_name(int ch, int control, int id)
 }
 
 typedef struct message { struct message *next; u8 ch, flags; u32 n, at; u8 data[4]; } message;
-typedef struct { u8 *b; u32 n, cap, total; int open, busy; } channel;
+typedef struct { u8 *b; u32 n, cap, total; int open, busy, crypt; } channel;
 
 struct aa {
   aa_host host;
@@ -610,7 +610,7 @@ static void on_stream(aa *s, int ch, int id, const u8 *p, u32 n)
     else if (ch == CH_MAP) event(s, AA_EV_MAP, 0, 0, 0);
     else if (stream >= 0 && stream < AA_STREAMS) event(s, AA_EV_AUDIO, stream, 0, 0);
     return;
-  case S_ACK: if (ch == CH_MIC) { s->mic_acked = 1; int k = (int)pb_get(p, n, 2, 1); s->mic_unacked = s->mic_unacked > k ? s->mic_unacked - k : 0; } return;
+  case S_ACK: if (ch == CH_MIC) { s->mic_acked = 1; u64 k64 = pb_get(p, n, 2, 1); if (k64 > 0 && k64 <= 0x7FFFFFFFu) { int k = (int)k64; s->mic_unacked = s->mic_unacked > k ? s->mic_unacked - k : 0; } } return;
   case S_MIC_ASK: {
     int on = (int)pb_get(p, n, 1, 0);
     say(s, AA_INFO, "[aa] microphone %s", on ? "opened" : "closed");
@@ -821,13 +821,17 @@ static void on_playback(aa *s, int id, const u8 *p, u32 n)
   }
 }
 
-static void on_message(aa *s, int ch, int control, const u8 *p, u32 n)
+static void on_message(aa *s, int ch, int control, int crypted, const u8 *p, u32 n)
 {
   if (n < 2) { say(s, AA_ERROR, "[aa] an empty message on channel %d", ch); return; }
   int id = p[0] << 8 | p[1];
   int data = !control && streams(ch) && (id == S_DATA || id == S_CONFIG_DATA || id == S_ACK);
   p += 2; n -= 2;
   if (ch >= CHANNELS) { say(s, AA_ERROR, "[aa] < channel %d, which is not ours: %x, %u bytes", ch, id, n); return; }
+  if (s->tls_on && !crypted && !(ch == CH_CONTROL && !control && (id == M_PING || id == M_PONG || (id == M_AUTH && s->stage == AA_AUTH)))) {
+    say(s, AA_ERROR, "[aa] unencrypted message %x on %s after TLS", id, channel_name[ch]);
+    return;
+  }
   note(s, 0, ch, control != 0, id);
   if (data ? s->told[ch]++ < 5 : id != M_PING && id != M_PONG) {
     char t[700];
@@ -881,7 +885,7 @@ static void collect(void *ctx, const u8 *p, u32 n)
 static void on_frame(aa *s, int ch, int flags, u32 total, const u8 *p, u32 n)
 {
   char t[260];
-  int drop = 0;
+  int drop = 0, is_crypt = (flags & F_CRYPT) != 0;
   s->n.in_frames++;
   if (ch >= CHANNELS) {
     /* encrypted data must pass through TLS all the same, or everything after it is unreadable */
@@ -892,23 +896,31 @@ static void on_frame(aa *s, int ch, int flags, u32 total, const u8 *p, u32 n)
     channel *c = &s->ch[ch];
     if (flags & F_FIRST) {
       if (c->busy) say(s, AA_ERROR, "[aa] %s: a message was not finished", channel_name[ch]);
-      c->n = 0; c->total = total; c->busy = 1;
+      if (s->tls_on && !is_crypt && ch != CH_CONTROL) {
+        say(s, AA_ERROR, "[aa] unencrypted frame on %s after TLS", channel_name[ch]);
+        c->busy = 0; drop = 1;
+      } else {
+        c->n = 0; c->total = total; c->busy = 1; c->crypt = is_crypt;
+      }
     } else if (!c->busy) {
       say(s, AA_ERROR, "[aa] %s: the middle of a message without its start", channel_name[ch]);
       if (!s->tls_on) s->n.foreign++;
       drop = 1;
+    } else if (c->crypt != is_crypt) {
+      say(s, AA_ERROR, "[aa] %s: mixed encrypted and plain fragments", channel_name[ch]);
+      c->busy = 0; drop = 1;
     }
     s->cur = ch;
   }
-  if (flags & F_CRYPT) {
-    if (!s->tls_on) { s->n.foreign++; say(s, AA_ERROR, "[aa] an encrypted frame before TLS is up: is another program talking to the phone as well?"); return; }
+  if (is_crypt) {
+    if (!s->tls_on) { if (ch < CHANNELS) s->ch[ch].busy = 0; s->n.foreign++; say(s, AA_ERROR, "[aa] an encrypted frame before TLS is up: is another program talking to the phone as well?"); return; }
     if (tls_push(&s->tls, p, n, send_tls, drop ? discard : collect) < 0) { set_stage(s, AA_FAILED, tls_error(&s->tls, t, sizeof t)); return; }
   } else if (!drop) collect(s, p, n);
   if (drop || !live(s) || !(flags & F_LAST)) return;
   channel *c = &s->ch[ch];
   c->busy = 0;
   if (c->total && c->total != c->n) say(s, AA_ERROR, "[aa] %s: a message of %u bytes should have had %u", channel_name[ch], c->n, c->total);
-  on_message(s, ch, (flags & F_CONTROL) != 0, c->b, c->n);
+  on_message(s, ch, (flags & F_CONTROL) != 0, c->crypt, c->b, c->n);
 }
 
 void aa_feed(aa *s, const u8 *p, u32 n)

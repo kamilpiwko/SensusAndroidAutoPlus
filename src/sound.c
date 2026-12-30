@@ -22,7 +22,7 @@ static ring rings[AA_STREAMS];
 static const int channels[AA_STREAMS] = { 2, 1, 1 };
 static const u32 rates[AA_STREAMS] = { 48000, 16000, 16000 };
 static const char *const names[AA_STREAMS] = { "music", "directions", "voice" };
-static lock lk, aac_lk, qvi_lk;
+static lock lk, aac_lk, qvi_lk, focus_lk;
 static HANDLE wake;
 static volatile int ready, owner_ready;
 static inline u32 ring_in(const ring *r) { return __atomic_load_n(&r->in, __ATOMIC_ACQUIRE); }
@@ -38,11 +38,16 @@ void sound_data(int stream, const u8 *p, u32 n)
   if (stream < 0 || stream >= AA_STREAMS || !__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return;
   ring *r = &rings[stream];
   n /= 2;
+  if (channels[stream] == 2) n &= ~1u;
+  if (!n) return;
   lock_in(&lk);
   u32 in = r->in, out = __atomic_load_n(&r->out, __ATOMIC_ACQUIRE);
   if (n > RING - (in - out)) { if (r->lost++ < 10) LOGE("[sound] %s: %u samples do not fit and are dropped", names[stream], n); }
-  r->last = GetTickCount();                            /* before the samples can be seen: with the old time beside new samples a stream started at once, without what is kept in hand */
-  if (!(n > RING - (in - out))) { for (u32 i = 0; i < n; i++) r->s[(in + i) % RING] = (short)(p[2 * i] | p[2 * i + 1] << 8); __atomic_store_n(&r->in, in + n, __ATOMIC_RELEASE); }
+  else {
+    __atomic_store_n(&r->last, GetTickCount(), __ATOMIC_RELEASE); /* before the samples can be seen */
+    for (u32 i = 0; i < n; i++) r->s[(in + i) % RING] = (short)(p[2 * i] | p[2 * i + 1] << 8);
+    __atomic_store_n(&r->in, in + n, __ATOMIC_RELEASE);
+  }
   lock_out(&lk);
   if (wake) SetEvent(wake);
 }
@@ -189,22 +194,31 @@ typedef unsigned char (*member)(void *);               /* a bool member function
 static void *resources, *media;
 static member ask, stopped, ask_info, give_info;
 static unsigned char (*device_id)(void *, int, DWORD *), (*mute)(void *, int);
-static volatile int info_ours, returned, wish, wish_new;
-static volatile u32 info_grant;
+static volatile int returned, wish, wish_new;
+static int quiet_req;
+static volatile u32 info_state;                        /* (gen << 1) | ours */
 static volatile int mic_on;                            /* the phone listens: the car's source for directions is not asked for meanwhile */
 static inline int sound_is_ours(void) { return __atomic_load_n(&sound_ours, __ATOMIC_ACQUIRE); }
-static inline int info_is_ours(void) { return __atomic_load_n(&info_ours, __ATOMIC_ACQUIRE); }
+static inline int info_is_ours(void) { return (int)(__atomic_load_n(&info_state, __ATOMIC_ACQUIRE) & 1u); }
+static void info_set(int on)
+{
+  u32 cur = __atomic_load_n(&info_state, __ATOMIC_ACQUIRE);
+  for (;;) {
+    u32 next = on ? ((cur + 2u) | 1u) : (cur & ~1u);
+    if (__atomic_compare_exchange_n(&info_state, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+  }
+}
 
 /* AbstractQVICIFResourceStatCallBack: a destructor and 13 calls, each with one answer. They may come on any thread; the answers
  * to a question come on ours, before the question returns. */
 #define CALL(n, what, ...) static void call##n(void *self, int a) { (void)self; a &= 0xFF; LOGD("[sound] the car: " what ": %d", a); __VA_ARGS__; }
 CALL(0, "?", (void)a)
-CALL(1, "second output", if (a) __atomic_fetch_add(&info_grant, 1, __ATOMIC_RELEASE); __atomic_store_n(&info_ours, a, __ATOMIC_RELEASE))
-CALL(2, "second output given back", __atomic_store_n(&info_ours, 0, __ATOMIC_RELEASE))
-CALL(3, "second output has changed", if (a) __atomic_fetch_add(&info_grant, 1, __ATOMIC_RELEASE); __atomic_store_n(&info_ours, a, __ATOMIC_RELEASE))
+CALL(1, "second output", info_set(a != 0))
+CALL(2, "second output given back", info_set(0))
+CALL(3, "second output has changed", info_set(a != 0))
 static void call4(void *self, int a) { static int before = -1; (void)self; a &= 0xFF; if (a != before) LOGD("[sound] the car: its sound: %d", a); before = a; __atomic_store_n(&sound_ours, a, __ATOMIC_RELEASE); }
 CALL(5, "its sound given back", __atomic_store_n(&sound_ours, 0, __ATOMIC_RELEASE))
-CALL(6, "its sound has changed", int was = sound_is_ours(); __atomic_store_n(&sound_ours, a, __ATOMIC_RELEASE); if (a && !was) __atomic_store_n(&returned, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake))      /* ours first: who sees `returned` must find the sound ours */
+CALL(6, "its sound has changed", int was = __atomic_exchange_n(&sound_ours, a, __ATOMIC_ACQ_REL); if (a && !was) __atomic_store_n(&returned, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake))      /* ours first: who sees `returned` must find the sound ours */
 CALL(7, "first microphone", (void)a)
 CALL(8, "first microphone given back", (void)a)
 CALL(9, "first microphone has changed", (void)a)
@@ -275,7 +289,9 @@ static int add(int s, int *mix, int frames, u32 rate, int level)
   int c = channels[s];
   if (!r->playing) {
     int w = way;
-    if (have < rates[s] / 100 * (s == AA_MEDIA ? ways[w].hand : ways[w].speech_hand) / 10 && !(have && GetTickCount() - r->last > (s == AA_MEDIA ? ways[w].quiet : ways[w].speech_quiet))) return 0;
+    u32 last = __atomic_load_n(&r->last, __ATOMIC_ACQUIRE);
+    u32 now = GetTickCount();
+    if (have < rates[s] / 100 * (s == AA_MEDIA ? ways[w].hand : ways[w].speech_hand) / 10 && !(have && (int)(now - last) > (int)(s == AA_MEDIA ? ways[w].quiet : ways[w].speech_quiet))) return 0;
     if (r->dry && GetTickCount() - r->dry < 3000) { r->holes++; r->hole_ms += GetTickCount() - r->dry; }
     r->playing = 1; r->pos = 0; r->dry = 0;
   }
@@ -329,7 +345,7 @@ static int (*w_open)(HANDLE *, UINT, const wave_format *, DWORD, DWORD, DWORD);
 static int (*w_prepare)(HANDLE, wave_header *, UINT), (*w_unprepare)(HANDLE, wave_header *, UINT), (*w_write)(HANDLE, wave_header *, UINT);
 static int (*w_reset)(HANDLE), (*w_close)(HANDLE);
 
-static int told_state;                                 /* what the phone was told last */
+static int told_state, told_on_main;                   /* what the phone was told last; whether that was on the main output */
 static void answer(int state, int by_itself)
 {
   told_state = state;
@@ -345,7 +361,7 @@ static u32 info_release_at;
 
 static void release_info(void)
 {
-  u32 g = __atomic_load_n(&info_grant, __ATOMIC_ACQUIRE);
+  u32 s = __atomic_load_n(&info_state, __ATOMIC_ACQUIRE);
   int r = -1;
   if (give_info && resources) {
     lock_in(&qvi_lk);
@@ -355,7 +371,7 @@ static void release_info(void)
   LOG("[sound] the second output is given back: %d", r);
   if (r == 1) {
     info_release_pending = 0;
-    if (__atomic_load_n(&info_grant, __ATOMIC_ACQUIRE) == g) __atomic_store_n(&info_ours, 0, __ATOMIC_RELEASE);
+    __atomic_compare_exchange_n(&info_state, &s, s & ~1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
   } else {
     info_release_pending = 1;
     info_release_at = GetTickCount();
@@ -364,17 +380,25 @@ static void release_info(void)
 
 static void wishes(void)
 {
-  if (__atomic_exchange_n(&quiet, 0, __ATOMIC_ACQUIRE)) {                                         /* the session is over */
-    __atomic_store_n(&wish_new, 0, __ATOMIC_RELEASE); music_wanted = 0; speech_open = speech_held = 0; info_kept = 0; info_release_pending = 0; __atomic_store_n(&returned, 0, __ATOMIC_RELEASE); told_state = 0;
+  int do_quiet, has_wish, w;
+  lock_in(&focus_lk);
+  do_quiet = quiet_req;
+  quiet_req = 0;
+  if (do_quiet) __atomic_store_n(&quiet, 0, __ATOMIC_RELEASE);
+  has_wish = wish_new;
+  w = wish;
+  wish_new = 0;
+  lock_out(&focus_lk);
+  if (do_quiet) {                                      /* the session is over */
+    music_wanted = 0; speech_open = speech_held = 0; info_kept = 0; info_release_pending = 0; __atomic_store_n(&returned, 0, __ATOMIC_RELEASE); told_state = 0; told_on_main = 0;
     lock_in(&aac_lk); aac_rd = aac_in; aac_stop_req = aac_tell_req = 0; aac_reset_req = 1; lock_out(&aac_lk);
     for (int i = 0; i < AA_STREAMS; i++) { ring_set_out(&rings[i], ring_in(&rings[i])); rings[i].playing = rings[i].on = 0; rings[i].dry = 0; }
   }
   if (!info_is_ours()) info_release_pending = 0;
+  if (told_on_main && told_state != AA_FOCUS_LOSS && told_state != 0 && !sound_is_ours()) { LOG("[sound] another source has the car's sound now"); told_on_main = 0; answer(AA_FOCUS_LOSS, 1); }
   if (!sound_is_ours()) speech_open = speech_held = 0;
-  if (told_state == AA_FOCUS_GAIN && !sound_is_ours()) { LOG("[sound] another source has the car's sound now"); answer(AA_FOCUS_LOSS, 1); }
-  if (__atomic_exchange_n(&returned, 0, __ATOMIC_ACQUIRE)) { if (music_wanted && sound_is_ours()) { LOG("[sound] the car's sound is ours again"); answer(AA_FOCUS_GAIN, 1); } }
-  if (!__atomic_exchange_n(&wish_new, 0, __ATOMIC_ACQUIRE)) return;
-  int w = __atomic_load_n(&wish, __ATOMIC_RELAXED);
+  if (__atomic_exchange_n(&returned, 0, __ATOMIC_ACQUIRE)) { if (music_wanted && sound_is_ours()) { LOG("[sound] the car's sound is ours again"); told_on_main = 1; answer(AA_FOCUS_GAIN, 1); } }
+  if (!has_wish) return;
   LOG("[sound] the phone %s", w == 1 ? "wants the sound" : w == 2 ? "wants the sound for a moment" : w == 3 ? "wants to speak over other sound" : "gives the sound back");
   if (w == 1) {
     if (!sound_is_ours() && resources) {
@@ -385,9 +409,12 @@ static void wishes(void)
       LOG("[sound] asked the car for its sound: %d, it is %s", r, sound_is_ours() ? "ours" : "another's");
     }
     music_wanted = 1;
-    answer(sound_is_ours() ? AA_FOCUS_GAIN : AA_FOCUS_LOSS, 0);
+    int ours = sound_is_ours();
+    told_on_main = ours;
+    answer(ours ? AA_FOCUS_GAIN : AA_FOCUS_LOSS, 0);
   } else if (w == 2 || w == 3) {
     if (sound_is_ours()) {                             /* what is allowed has to be heard, also when no music was asked for since the phone came, or since a call */
+      told_on_main = 1;
       speech_open = speech_held = 1;
       answer(w == 2 ? AA_FOCUS_GAIN_TRANSIENT : AA_FOCUS_GUIDANCE, 0);
       return;
@@ -399,12 +426,15 @@ static void wishes(void)
       for (int i = 0; i < 12 && !info_is_ours(); i++) Sleep(25);
       LOG("[sound] asked the car for its second output: %d, it is %s", r, info_is_ours() ? "ours" : "not ours");
     }
-    info_kept = info_is_ours();
-    if (info_kept) info_release_pending = 0;
-    answer(!info_is_ours() ? AA_FOCUS_LOSS : w == 2 ? AA_FOCUS_GAIN_TRANSIENT : AA_FOCUS_GUIDANCE, 0);
+    int info = info_is_ours();
+    info_kept = info;
+    if (info) info_release_pending = 0;
+    told_on_main = 0;
+    answer(!info ? AA_FOCUS_LOSS : w == 2 ? AA_FOCUS_GAIN_TRANSIENT : AA_FOCUS_GUIDANCE, 0);
   } else {
     if (!sound_is_ours()) music_wanted = 0;            /* else it is kept, silent: the phone gives it back after every song and direction */
     info_kept = speech_held = 0;
+    told_on_main = 0;
     answer(AA_FOCUS_LOSS, 0);
   }
 }
@@ -427,7 +457,7 @@ static int play_on(int music)
     LOG("[sound] waveOutOpen, device %d, %u Hz: %d (0 is good)", (int)device, tries[k], e);
     if (!e) break;
   }
-  if (e) return 0;
+  if (e) { if (music) speech_open = speech_held = 0; return 0; }
   for (int i = 0; i < BUFFERS; i++) {
     memset(&header[i], 0, sizeof header[i]);
     header[i].data = (char *)samples[i];
@@ -436,6 +466,7 @@ static int play_on(int music)
       LOGE("[sound] waveOutPrepareHeader: %d", e);
       if (w_unprepare) for (int j = 0; j < i; j++) w_unprepare(out, &header[j], sizeof header[j]);
       w_close(out);
+      if (music) speech_open = speech_held = 0;
       return 0;
     }
     header[i].flags |= DONE;
@@ -448,9 +479,8 @@ static int play_on(int music)
   }
   for (int i = 0; ; i = (i + 1) % BUFFERS) {
     u32 t = GetTickCount();
-    volatile DWORD *flags = &header[i].flags;
-    if (written > BUFFERS && (*flags & DONE)) { int all = 1; for (int j = 0; j < BUFFERS; j++) all &= (int)(*(volatile DWORD *)&header[j].flags & DONE); if (all) short_of++; }
-    while (!(*flags & DONE)) {
+    if (written > BUFFERS && (__atomic_load_n(&header[i].flags, __ATOMIC_ACQUIRE) & DONE)) { int all = 1; for (int j = 0; j < BUFFERS; j++) all &= (int)(__atomic_load_n(&header[j].flags, __ATOMIC_ACQUIRE) & DONE); if (all) short_of++; }
+    while (!(__atomic_load_n(&header[i].flags, __ATOMIC_ACQUIRE) & DONE)) {
       if (GetTickCount() - t > 3000) { LOGE("[sound] the output has stopped taking anything"); result = 0; goto done; }
       if (music ? !sound_is_ours() : !info_is_ours()) { if (wake) SetEvent(wake); goto done; }
       Sleep(3);
@@ -473,7 +503,7 @@ static int play_on(int music)
                                        rings[1].holes + rings[2].holes, rings[1].hole_ms + rings[2].hole_ms, waiting(0), waiting(1), waiting(2));
   }
 done:
-  if (music && !sound_is_ours()) speech_open = speech_held = 0;
+  if (music && (!result || !sound_is_ours())) speech_open = speech_held = 0;
   if (w_reset) w_reset(out);
   if (w_unprepare) for (int i = 0; i < BUFFERS; i++) w_unprepare(out, &header[i], sizeof header[i]);
   LOG("[sound] waveOutClose: %d, %u ms were played; holes so far: music %u (%u ms), speech %u (%u ms)", w_close(out), written * 10, rings[0].holes, rings[0].hole_ms, rings[1].holes + rings[2].holes, rings[1].hole_ms + rings[2].hole_ms);
@@ -495,8 +525,13 @@ static DWORD sound_thread(void *unused)
   else for (int i = 0; i < 6; i++) sound_device(i, "type");
   __atomic_store_n(&ready, asks && w_open && w_close && w_prepare && w_write, __ATOMIC_RELEASE);
   for (;;) {
-    WaitForSingleObject(wake, 100);
-    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) { if (__atomic_exchange_n(&wish_new, 0, __ATOMIC_ACQUIRE)) answer(AA_FOCUS_LOSS, 0); continue; }
+    if (wake) WaitForSingleObject(wake, 100); else Sleep(100);
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+      int has_wish;
+      lock_in(&focus_lk); has_wish = wish_new; wish_new = 0; lock_out(&focus_lk);
+      if (has_wish) answer(AA_FOCUS_LOSS, 0);
+      continue;
+    }
     wishes();
     int music = sound_is_ours() && (music_wanted || speech_open), second = !sound_is_ours() && info_is_ours() && (!info_release_pending || speaking() || info_kept);
     if (failed > 5) { music = second = 0; }
@@ -606,7 +641,7 @@ static DWORD voice_thread(void *unused)
     }
     /* V_OWN */
     int all = 1, k = -1, any = 0, stop = v_stopping || v_quiet || __atomic_load_n(&mic_on, __ATOMIC_ACQUIRE) || !__atomic_load_n(&ready, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < V_BUFFERS; i++) { if (*(volatile DWORD *)&v_header[i].flags & DONE) { if (k < 0) k = i; } else all = 0; }
+    for (int i = 0; i < V_BUFFERS; i++) { if (__atomic_load_n(&v_header[i].flags, __ATOMIC_ACQUIRE) & DONE) { if (k < 0) k = i; } else all = 0; }
     if (k >= 0 && !stop) {
       memset(mix, 0, sizeof mix);
       lock_in(&voice_lk); any = add(AA_GUIDANCE, mix, V_FRAMES, 16000, voice_level()) | add(AA_SPEECH, mix, V_FRAMES, 16000, voice_level()); lock_out(&voice_lk);
@@ -630,8 +665,8 @@ static DWORD voice_thread(void *unused)
   }
 }
 
-void sound_focus(int w) { __atomic_store_n(&wish, w, __ATOMIC_RELAXED); __atomic_store_n(&wish_new, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
-void sound_quiet(void) { __atomic_fetch_add(&aac_epoch, 1, __ATOMIC_RELEASE); __atomic_store_n(&quiet, 1, __ATOMIC_RELEASE); __atomic_store_n(&voice_quiet, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
+void sound_focus(int w) { lock_in(&focus_lk); wish = w; wish_new = 1; lock_out(&focus_lk); if (wake) SetEvent(wake); }
+void sound_quiet(void) { __atomic_fetch_add(&aac_epoch, 1, __ATOMIC_RELEASE); lock_in(&focus_lk); quiet_req = 1; wish_new = 0; __atomic_store_n(&quiet, 1, __ATOMIC_RELEASE); lock_out(&focus_lk); __atomic_store_n(&voice_quiet, 1, __ATOMIC_RELEASE); if (wake) SetEvent(wake); }
 void sound_end(void)
 {
   __atomic_store_n(&voice_stop, 1, __ATOMIC_RELEASE);
@@ -644,8 +679,9 @@ void sound_end(void)
 }
 void sound_start(void)
 {
-  lock_init(&lk); lock_init(&aac_lk); lock_init(&qvi_lk); lock_init(&voice_lk);
+  lock_init(&lk); lock_init(&aac_lk); lock_init(&qvi_lk); lock_init(&focus_lk); lock_init(&voice_lk);
   wake = CreateEventW(0, 0, 0, 0);
+  if (!wake) LOGE("[sound] no wake event");
   thread_start("sound", sound_thread, 0, 0, 235);
   voice_th = thread_start("voice", voice_thread, 0, 0, 235);
 }
