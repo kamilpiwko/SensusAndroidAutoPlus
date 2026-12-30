@@ -60,7 +60,8 @@ void *ihu_read_file(LPCWSTR path, DWORD *size)
 {
   HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
   if (h == INVALID_HANDLE_VALUE) return 0;
-  DWORD n = GetFileSize(h, 0), got = 0;
+  DWORD high = 0, n = GetFileSize(h, &high), got = 0;
+  if (high || n == 0xFFFFFFFFu || n > (64u << 20)) { CloseHandle(h); return 0; }
   BYTE *b = ihu_alloc(n + 2);
   if (b && !(ReadFile(h, b, n, &got, 0) && got == n)) { ihu_free(b); b = 0; }
   CloseHandle(h);

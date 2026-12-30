@@ -121,23 +121,25 @@ static DWORD receive(void *unused)
 static void teardown(void)
 {
   guide_give_back();
-  if (rx) { if (quit) quit(iface); WaitForSingleObject(rx, 1000); CloseHandle(rx); rx = 0; }
-  if (receiver_slot && *receiver_slot == (void *)receiver) { *receiver_slot = 0; receiver_slot = 0; }
+  int rx_stopped = 1, dispatch_stopped = 1;
+  if (rx) { if (quit) quit(iface); rx_stopped = (WaitForSingleObject(rx, 1000) == 0); CloseHandle(rx); rx = 0; }
   __atomic_store_n(&dispatch_cancel, 1, __ATOMIC_SEQ_CST);
   if (dispatch) {
     if (__atomic_load_n(&dispatcher_ready, __ATOMIC_SEQ_CST)) {
       if (stop) stop(dispatcher);
       DWORD dw = WaitForSingleObject(dispatch, 1000);
+      dispatch_stopped = (dw == 0);
       CloseHandle(dispatch);
       dispatch = 0;
       if (made && (dispatch_waited_ok || dw == 0)) { CloseHandle(made); made = 0; }
     } else if (dispatch_waited_ok) {
-      WaitForSingleObject(dispatch, 1000);
+      dispatch_stopped = (WaitForSingleObject(dispatch, 1000) == 0);
       CloseHandle(dispatch);
       dispatch = 0;
       if (made) { CloseHandle(made); made = 0; }
-    }
+    } else dispatch_stopped = 0;
   } else if (made) { CloseHandle(made); made = 0; }
+  if (rx_stopped && dispatch_stopped && receiver_slot && *receiver_slot == (void *)receiver) { *receiver_slot = 0; receiver_slot = 0; }
 }
 
 static int begin(void)

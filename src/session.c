@@ -363,7 +363,7 @@ void session_open(int wireless)
   c.location = g_set.car_position && !old_unit();      /* only if it is wanted, and only seen on a 3.2 */
   got_to = 0; far_at = GetTickCount() - 1000;
   sound_way(wireless);
-  put(c.bluetooth, sizeof c.bluetooth, g_set.bluetooth);
+  settings_copy_strings(c.bluetooth, sizeof c.bluetooth, 0, 0);
   put(c.name, sizeof c.name, "Android Auto+");
   put(c.version, sizeof c.version, APP_VERSION);
   random_bytes(c.seed, 32);

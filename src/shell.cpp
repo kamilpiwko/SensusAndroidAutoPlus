@@ -139,6 +139,7 @@ public:
   {
     LOG("[view] notifyWillSetWidgetState");
     changing = true;
+    if (quick) { killTimer(quick); quick = 0; }
     plane();
     described = 0;                                     /* given anew after every change, as the unit may have shown another app */
     watch();
@@ -154,6 +155,7 @@ public:
     applyLayout();
     plane();
     watch();
+    if (allowed && shown == 1) view->quickWindow()->update();
   }
 
   void onFrame() { if (!frames++) LOG("[view] first frame drawn"); video_swapped(); }
@@ -271,7 +273,7 @@ public:
     if (!sysui) return;
     SystemUI_LayoutInfo l = sysui->getWidgetAttribute();
     int now = l.layoutState == 2 ? 1 : 2;
-    if (described != now) { described = now; describe(sysui, now == 1); }
+    if (!changing && described != now) { described = now; describe(sysui, now == 1); }
     if (changing && l.layoutState != 3 && l.layoutState != 4) return;      /* on its way out: as it is until onDid */
     if (l.x != last.x || l.y != last.y || l.width != last.width || l.height != last.height || l.secondaryY != last.secondaryY || l.layoutState != last.layoutState) {
       if (last.layoutState == 4 && l.layoutState != 4 && pages) { pages = 0; set("pages", 0); }      /* next time it opens with the phone's picture again */
@@ -317,8 +319,8 @@ public:
     session_screen(open);
     if (small && on) screen_holes(gx + knob / 2, ky + knob / 2, fx + knob / 2, ky + knob / 2, knob / 2 - 1); else screen_holes(0, 0, 0, 0, 0);
     if (on) screen_place(x, y, w, h, part); else screen_place(0, 0, 0, 0, 10000);
-    if (small != smaller) { smaller = small; if (on) { LOG("[view] the phone's picture is now %dx%d at %d,%d", w, h, x, y); view->quickWindow()->update(); } }
-    if (on != shown) { shown = on; LOG("[view] the phone's picture is %s", on ? "on the screen" : "not shown"); view->quickWindow()->update(); }
+    if (small != smaller) { smaller = small; if (on) { LOG("[view] the phone's picture is now %dx%d at %d,%d", w, h, x, y); if (!changing) view->quickWindow()->update(); } }
+    if (on != shown) { shown = on; LOG("[view] the phone's picture is %s", on ? "on the screen" : "not shown"); if (!changing) view->quickWindow()->update(); }
     plane();
   }
 
@@ -355,12 +357,12 @@ private:
    * and sixty of them a second can be shown. The beat of 20 ms, a coarse one, let through fifty at best */
   void onPicture()
   {
-    if (allowed && shown == 1 && seen != video_pictures) { seen = video_pictures; view->quickWindow()->update(); }
+    if (!changing && allowed && shown == 1 && seen != video_pictures) { seen = video_pictures; view->quickWindow()->update(); }
   }
   void onBeat()
   {
     if (save_pending) { save_pending = false; settings_save(); }
-    bool fast = allowed && shown == 1;
+    bool fast = !changing && allowed && shown == 1;
     if (fast && !quick) quick = startTimer(5, Qt::PreciseTimer);
     else if (!fast && quick) { killTimer(quick); quick = 0; }
     onPicture();
@@ -414,7 +416,7 @@ private:
   {
     unsigned t = GetTickCount();
     int c = wall(), ticks_gone = (int)(t - tick) / 1000, clock_gone = c - clock;
-    bool woke = ticks_gone >= 20 || (clock_gone - ticks_gone >= 60 && t - born > 180000);
+    bool woke = ticks_gone >= 20 || (clock_gone - ticks_gone >= 300 && t - born > 180000);
     tick = t; clock = c;
     if (!woke) return;
     LOG("[view] %d s by the ticks and %d s by the clock have gone by at once", ticks_gone, clock_gone);
@@ -439,7 +441,12 @@ private:
     if (u.guiding != said.guiding) set("guiding", u.guiding);
     if (u.playing != said.playing) set("playing", u.playing);
     if (u.identity != said.identity) set("identity", u.identity);
-    if (told_size != resolution() || told_taken != settings_taken) showSettings();
+    u32 taken = __atomic_load_n(&settings_taken, __ATOMIC_ACQUIRE);
+    if (told_taken != taken) {
+      showSettings();
+      if (g_set.hud_guidance) hud_start();
+      if (g_set.guidance_source) guide_start();
+    } else if (told_size != resolution()) showSettings();
     static int small_said = 0, view_said = -1;
     if (car_small_display() != small_said) { small_said = car_small_display(); set("smallDisplay", small_said); }
     static int room_said = 0;
@@ -455,14 +462,15 @@ private:
     said = u;
     if (other) show();
     else if (graph30_rows() != plane_rows) plane();
-    if (shown != 1 && logs_seen != log_count) { logs_seen = log_count; log_tail(lines, sizeof lines, 14); set("lines", lines); }
+    u32 lc = __atomic_load_n(&log_count, __ATOMIC_ACQUIRE);
+    if (shown != 1 && logs_seen != lc) { logs_seen = lc; log_tail(lines, sizeof lines, 14); set("lines", lines); }
   }
 
   static int resolution() { return g_set.portrait && g_set.resolution != 480 && !ihu30() ? 1280 : g_set.resolution; }     /* as the page has it, see command 3 */
 
   void showSettings()
   {
-    told_size = resolution(); told_taken = settings_taken;
+    told_size = resolution(); told_taken = __atomic_load_n(&settings_taken, __ATOMIC_ACQUIRE);
     set("resolution", resolution()); set("fps", g_set.fps); set("size", g_set.size); set("dpi", g_set.dpi); set("dpiNormal", session_dpi_normal()); set("oldUnit", ihu30()); set("mapHeld", plane_held() || (old_unit() && clusterout_held())); set("night0", g_set.night); set("mic", g_set.mic); set("wireless", g_set.wireless); set("display", g_set.display); set("map", g_set.map); set("fullScreen", g_set.full); set("transparency", g_set.card_transparency); set("picturesAhead", g_set.unacked); set("mapArea", g_set.live_area); set("voiceSource", g_set.guidance_source); set("voiceVolume", g_set.voice_volume); set("turnPictures", g_set.turn_pictures); set("carPosition", g_set.car_position); set("hudGuidance", g_set.hud_guidance); set("turnCard", g_set.map_card); set("oldUnit30", old_unit()); set("fixedPicture", video_plane()); set("mapWidth", g_set.live_w); set("mapHeight", g_set.live_h);
     set("version", APP_VERSION);
     set("mapSong", g_set.map_song); set("songAlone", g_set.song_alone); set("mapZoom", (g_set.live_dpi * 100 + 70) / 140); set("mapTouch", g_set.live_touch);

@@ -372,27 +372,41 @@ static int crossed;                                    /* it ended because anoth
 enum { LET_GO = 3000 };
 static volatile int whose;
 static int burnt;
-static u32 took_at;
-int usb_phone(void) { return whose; }
+static volatile u32 took_at;
+static volatile int took_lk, usb_ending;
+int usb_phone(void) { return __atomic_load_n(&whose, __ATOMIC_ACQUIRE); }
 static HANDLE ours, burnt_event;                       /* what the service is told, and what it tells: a phone here is ours; a reset has gone wrong before */
-static void now_is(int w) { whose = w; if (ours) { if (w == PHONE_OURS) SetEvent(ours); else ResetEvent(ours); } }
+static void now_is(int w) { __atomic_store_n(&whose, w, __ATOMIC_RELEASE); if (ours) { if (w == PHONE_OURS) SetEvent(ours); else ResetEvent(ours); } }
 static void took(int on)
 {
   wchar_t w[320];
   DWORD put;
   if (!old_unit()) return;
   wsprintfW(w, L"%stakeover.try", g_data);
-  took_at = on ? GetTickCount() | 1 : 0;
-  if (!on) { DeleteFileW(w); return; }
-  log_flush();
+  if (on) log_flush();
+  while (__atomic_exchange_n(&took_lk, 1, __ATOMIC_ACQUIRE)) Sleep(1);
+  if (!on) {
+    DeleteFileW(w);
+    __atomic_store_n(&took_at, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&took_lk, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  if (__atomic_load_n(&usb_ending, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&took_lk, 0, __ATOMIC_RELEASE);
+    return;
+  }
   HANDLE h = CreateFileW(w, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | 0x80000000u, 0);     /* FILE_FLAG_WRITE_THROUGH */
-  if (h == INVALID_HANDLE_VALUE) return;
-  WriteFile(h, "1", 1, &put, 0);
-  FlushFileBuffers(h);
-  CloseHandle(h);
+  if (h != INVALID_HANDLE_VALUE) {
+    WriteFile(h, "1", 1, &put, 0);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    u32 t = GetTickCount();
+    __atomic_store_n(&took_at, t ? t : 1, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&took_lk, 0, __ATOMIC_RELEASE);
 }
-void usb_end(void) { if (took_at) took(0); }           /* the app leaves in good order: nothing has gone wrong */
-static void took_check(void) { if (took_at && GetTickCount() - took_at > 60000) took(0); }
+void usb_end(void) { __atomic_store_n(&usb_ending, 1, __ATOMIC_RELEASE); took(0); }           /* the app leaves in good order: nothing has gone wrong */
+static void took_check(void) { u32 at = __atomic_load_n(&took_at, __ATOMIC_ACQUIRE); if (at && GetTickCount() - at > 60000) took(0); }
 static void took_before(void)
 {
   wchar_t w[320];

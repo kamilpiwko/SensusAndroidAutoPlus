@@ -146,7 +146,14 @@ static void find_handler(void *unused)
 }
 
 /* ---- what is handed over ---- */
-static u32 sign[40], images[40], road[40], leave[40], lanes[40], head[16], items[40];
+#define OBJ_GUARD 0x5AFE0B1Du
+typedef struct { u32 body[40], guard[4]; } obj40;
+typedef struct { u32 body[16], guard[4]; } obj16;
+static void guard_set(u32 *g) { for (int i = 0; i < 4; i++) g[i] = OBJ_GUARD; }
+static int guard_ok(const u32 *g) { for (int i = 0; i < 4; i++) if (g[i] != OBJ_GUARD) return 0; return 1; }
+static obj40 sign_o, images_o, road_o, leave_o, lanes_o, items_o;
+static obj16 head_o;
+static int clearing;
 static void ints(u32 *o, int at, int n, int first, int others)
 {
   int *(*at_int)(void *, int) = CALL(int *(*)(void *, int), W(car->int_at));
@@ -163,13 +170,19 @@ typedef struct { u32 cross; int dim_lanes, hud_lanes; hud_turn of; u32 at; } dra
 static drawn cur, next;                                /* the one on the displays, and the one that is being drawn */
 static u32 cross = 0x40000000, waiting;                /* the number of the last sign: they only grow. How many were drawn and never shown */
 
-static void ask_to_draw(int hud_kind, int dim)
+static int ask_to_draw(int hud_kind, int dim)
 {
   static const wchar_t none[] = L"";
-  u32 *const all[5] = { sign, images, road, leave, lanes };
+  obj40 *const objs[5] = { &sign_o, &images_o, &road_o, &leave_o, &lanes_o };
+  u32 *sign = sign_o.body, *images = images_o.body, *road = road_o.body, *leave = leave_o.body, *lanes = lanes_o.body;
   hud_turn *t = &next.of;
   in_car = 1;
-  for (int i = 0; i < 5; i++) { memset(all[i], 0, sizeof sign); CALL(void *(*)(void *), car->make[i])(all[i]); }
+  for (int i = 0; i < 5; i++) {
+    memset(objs[i]->body, 0, sizeof objs[i]->body);
+    guard_set(objs[i]->guard);
+    CALL(void *(*)(void *), car->make[i])(objs[i]->body);
+    if (!guard_ok(objs[i]->guard)) { in_car = 0; refuse(WHY_OBJECTS); clearing = 2; return 0; }
+  }
   sign[1] = 3;
   ints(sign, 2, 16, 1, 0); set_int(sign, 2, 1, 7); set_int(sign, 2, 2, 10);
   ints(sign, 3, 16, 0, 0); ints(sign, 4, 16, 0, 0);
@@ -197,8 +210,10 @@ static void ask_to_draw(int hud_kind, int dim)
     for (int i = 0; i < t->lanes; i++) { set_int(lanes, 8, i, t->open[i]); set_int(lanes, 9, i, t->take[i]); set_bool(lanes, 10, i, t->best[i]); }
   }
   CALL(int (*)(void *, void *, void *, void *, void *, int), car->draw)(sign, images, road, leave, lanes, 0);
-  for (int i = 4; i >= 0; i--) CALL(void (*)(void *), car->drop[i])(all[i]);
+  for (int i = 4; i >= 0; i--) CALL(void (*)(void *), car->drop[i])(objs[i]->body);
   in_car = 0;
+  for (int i = 0; i < 5; i++) if (!guard_ok(objs[i]->guard)) { refuse(WHY_OBJECTS); clearing = 2; return 0; }
+  return 1;
 }
 
 /* the ten places: 0 to 2 the driver display's lines, 3 its large arrow, 4 its lanes, 5 its small arrow, 7 the head-up display's line, 8 its arrow, 9 its lanes */
@@ -208,9 +223,14 @@ static int show(const drawn *d, int have, int dim)      /* d 0 or have without M
   static const u8 size[8] = { 4, 4, 16, 0, 0, 0, 0, 16 };
   int away = have < 0, picture = !away && d && have & MAIN;
   if (!picture) have = 0;
-  memset(head, 0, sizeof head); memset(items, 0, sizeof items);
+  u32 *head = head_o.body, *items = items_o.body;
+  memset(head, 0, sizeof head_o.body); memset(items, 0, sizeof items_o.body);
+  guard_set(head_o.guard); guard_set(items_o.guard);
   in_car = 1;
-  CALL(void *(*)(void *), car->make_head)(head); CALL(void *(*)(void *), car->make_items)(items);
+  CALL(void *(*)(void *), car->make_head)(head);
+  if (!guard_ok(head_o.guard)) { in_car = 0; refuse(WHY_OBJECTS); clearing = 2; return 0; }
+  CALL(void *(*)(void *), car->make_items)(items);
+  if (!guard_ok(items_o.guard)) { in_car = 0; refuse(WHY_OBJECTS); clearing = 2; return 0; }
   head[1] = away ? 0 : have & DIM_LANES && dim == 1 ? 2 : 1; head[2] = 1; head[3] = 10;
   for (int i = 0; i < 16; i++) {
     int in = i < 10, kind = i < 3 || i == 7;           /* a line of words */
@@ -228,6 +248,7 @@ static int show(const drawn *d, int have, int dim)      /* d 0 or have without M
   int ok = CALL(int (*)(void *, void *), car->area)(head, items) == 1;
   CALL(void (*)(void *), car->drop_items)(items);
   in_car = 0;
+  if (!guard_ok(head_o.guard) || !guard_ok(items_o.guard)) { refuse(WHY_OBJECTS); clearing = 2; return 0; }
   return ok;
 }
 
@@ -256,7 +277,7 @@ static int have_of(const drawn *d, u32 keeper)         /* What there is of it. T
 }
 
 static u32 asked, sent_at, lost_signs;                 /* the turn that was given to be drawn; when something was shown last */
-static int sent, sent_have, clearing;
+static int sent, sent_have;
 static u32 idle_at;                                    /* the display could not be told anything: when that was */
 static hud_turn said;                                  /* the words that are shown */
 
@@ -298,7 +319,7 @@ static void work(void *unused)
       memcpy(&next.of, &now, sizeof now);
       next.at = t; next.cross = ++cross; next.dim_lanes = next.hud_lanes = 0;
       if (now.lanes > 0 && now.lanes <= HUD_LANES && (dim == 1 || dim == 2)) { next.dim_lanes = dim == 1 ? 4 : 6; next.hud_lanes = hud == 4 ? 12 : 9; }
-      ask_to_draw(hud, dim);
+      if (!ask_to_draw(hud, dim)) { next.cross = 0; return; }
       waiting++; asked = now.turn; share->pictures++;
     }
   }
@@ -330,12 +351,20 @@ static void clear_only(void *unused)                   /* after a fault: one cal
 }
 
 /* An event of the car's kind: what it begins with, and of its functions the first two are ours. One at a time. */
-static u32 event[16], event_calls[9], events_lost;
+static obj16 event_o[2];
+static int event_idx;
+static u32 event_calls[9], events_lost;
+static void *(*orig_event_end)(u32 *, u32);
+static void call_orig_end(void *e) { if (orig_event_end) orig_event_end((u32 *)e, 0); }
 static volatile int on_way, ran, proven;               /* proven: the first one, which did nothing, came to the right place */
 static void *event_end(u32 *e, u32 flags)
 {
   (void)flags;                                         /* the memory is ours, and stays */
   if (!ran) __atomic_fetch_add(&events_lost, 1, __ATOMIC_RELAXED);
+  if (orig_event_end) {
+    if (tls_slot != 0xFFFFFFFFu && tls_get && tls_get(tls_slot)) orig_event_end(e, 0);
+    else if (guard_call(1, call_orig_end, e)) clearing = 2;
+  }
   __atomic_store_n(&on_way, 0, __ATOMIC_RELEASE);
   return e;
 }
@@ -359,8 +388,19 @@ static void event_run(u32 *e, u32 to)
 static void post(void *unused)
 {
   (void)unused;
+  obj16 *eb = &event_o[event_idx ^= 1];
+  u32 *event = eb->body;
+  memset(event, 0, sizeof eb->body);
+  guard_set(eb->guard);
   CALL(void (*)(u32 *, long), W(car->event_make))(event, 0);
+  if (!guard_ok(eb->guard) || !event[0] || (event[0] & 3)) {
+    refuse(WHY_OBJECTS);
+    clearing = 2;
+    __atomic_store_n(&on_way, 0, __ATOMIC_RELEASE);
+    return;
+  }
   memcpy(event_calls, (const void *)(size_t)event[0], sizeof event_calls);
+  orig_event_end = (void *(*)(u32 *, u32))(size_t)event_calls[0];
   event_calls[0] = (u32)(size_t)event_end; event_calls[1] = (u32)(size_t)event_run;
   event[0] = (u32)(size_t)event_calls;
   CALL(void (*)(u32, u32 *), W(car->event_post))(handler, event);      /* it is the car's from here on, also if it cannot be queued */

@@ -86,6 +86,7 @@ void settings_load(void);
 void settings_save(void);
 extern volatile u32 settings_taken;                    /* how often settings came from a stick */
 int settings_text(const char *text, u32 n);            /* takes over what is in it; how many lines were understood */
+void settings_copy_strings(char *bt, int bt_cap, char *phone, int phone_cap);
 
 /* ---- usb.c ---- */
 void usb_start(void);

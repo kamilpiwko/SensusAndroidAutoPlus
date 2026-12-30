@@ -135,6 +135,8 @@ static u32 try_to(u32 ip, u32 ms, int *why)
 /* The unit's firewall stops an app's connections with 10013. The rule of firewall.c should do for one inside the Wi-Fi network.
  * If it does not, the address is registered with the unit's framework as well: first in the form that is known to work, then with
  * our own port. Not before it is needed: the framework may connect by itself, and the phone's server takes one visitor at a time. */
+static volatile int permit_held;
+
 static u32 open_to(u32 ip, u32 ms, int *why)
 {
   static int way;                                      /* what has worked: 0 the rule alone, 1 and 2 registered */
@@ -148,10 +150,11 @@ static u32 open_to(u32 ip, u32 ms, int *why)
     if (way) i = way;                                  /* it was given back meanwhile: the same once more */
     fmt(host, sizeof host, i == 1 ? "%d.%d.%d.%d" : "%d.%d.%d.%d:5277", p[0], p[1], p[2], p[3]);
     LOG("[net] the unit's firewall refuses: registering the phone's address, way %d", i);
-    if (permit_ask(host)) s = try_to(ip, ms, why);
+    if (permit_ask(host)) { __atomic_store_n(&permit_held, 1, __ATOMIC_RELEASE); s = try_to(ip, ms, why); }
     if (s != NONE || *why != 10013) { way = i; way_ip = ip; LOG("[net] way %d has opened it", i); }
     else if (way) { way = 0; break; }
   }
+  if (s == NONE && __atomic_exchange_n(&permit_held, 0, __ATOMIC_ACQ_REL)) permit_ask("");
   return s;
 }
 
@@ -204,9 +207,11 @@ int net_find(char *text, int cap)
   text[0] = 0;
   load();
   if (!n.ok) return 0;
-  if (g_set.phone_address[0]) {
+  char phone_addr[20];
+  settings_copy_strings(0, 0, phone_addr, sizeof phone_addr);
+  if (phone_addr[0]) {
     u32 a;
-    if (parse(g_set.phone_address, &a)) count = add_ip(ip, count, room, a);
+    if (parse(phone_addr, &a)) count = add_ip(ip, count, room, a);
     else { fmt(text, cap, "phone_address in the settings is not an address."); return 0; }
   }
   gw = gateways(gate, (int)(sizeof gate / sizeof *gate));
@@ -287,9 +292,11 @@ int net_write(const u8 *p, int len)                    /* bytes taken, -1 it is 
 void net_close(void)
 {
   u32 s = __atomic_exchange_n(&sock, NONE, __ATOMIC_SEQ_CST);
-  if (s == NONE) return;
-  int i = 0;
-  for (; i < 60 && __atomic_load_n(&sock_users, __ATOMIC_SEQ_CST) > 0; i++) Sleep(10);
-  if (i == 60 && __atomic_load_n(&sock_users, __ATOMIC_SEQ_CST) > 0) LOGE("[net] closing socket with active user after 600 ms");
-  n.close(s);
+  if (s != NONE) {
+    int i = 0;
+    for (; i < 100 && __atomic_load_n(&sock_users, __ATOMIC_SEQ_CST) > 0; i++) Sleep(10);
+    if (i == 100 && __atomic_load_n(&sock_users, __ATOMIC_SEQ_CST) > 0) LOGE("[net] closing socket with active user after 1000 ms");
+    n.close(s);
+  }
+  if (__atomic_exchange_n(&permit_held, 0, __ATOMIC_ACQ_REL)) permit_ask("");
 }

@@ -57,7 +57,16 @@ int settings_text(const char *t, u32 n)
   return known;
 }
 
-static void path_of(wchar_t *w) { wsprintfW(w, L"%ssettings.txt", g_data); }
+static void path_ext(wchar_t *w, const wchar_t *name) { wsprintfW(w, L"%s%s", g_data, name); }
+static void path_of(wchar_t *w) { path_ext(w, L"settings.txt"); }
+
+void settings_copy_strings(char *bt, int bt_cap, char *phone, int phone_cap)
+{
+  settings_lock();
+  if (bt && bt_cap > 0) fmt(bt, bt_cap, "%s", g_set.bluetooth);
+  if (phone && phone_cap > 0) fmt(phone, phone_cap, "%s", g_set.phone_address);
+  lock_out(&lk);
+}
 
 /* 1: an IHU 3.0, by the display driver, as the Store tells them apart. old_unit() asks for the decoder instead: what a 3.1 has there is not known */
 int ihu30(void)
@@ -72,6 +81,11 @@ void settings_load(void)
   DWORD n = 0;
   g_set.map = -1;                                      /* not chosen yet */
   path_of(w);
+  if (!ihu_file_exists(w)) {
+    wchar_t bak[320];
+    path_ext(bak, L"settings.bak");
+    if (ihu_file_exists(bak)) MoveFileW(bak, w);
+  }
   char *t = ihu_file_exists(w) ? ihu_read_file(w, &n) : 0;
   int had = t != 0;
   if (t) { settings_text(t, n); ihu_free(t); }
@@ -95,21 +109,32 @@ void settings_load(void)
 void settings_save(void)
 {
   char t[1600];                                        /* not static: more than one thread saves */
-  wchar_t w[320];
+  wchar_t w[320], tmp[320], bak[320];
   int o = 0;
-  DWORD put;
+  DWORD put = 0;
   settings_lock();
   for (int k = 0; k < COUNT; k++) o += fmt(t + o, (int)sizeof t - o, "%s = %d\r\n", all[k].name, *all[k].at);
   if (g_set.bluetooth[0]) o += fmt(t + o, (int)sizeof t - o, "bluetooth_address = %s\r\n", g_set.bluetooth);
   if (g_set.phone_address[0]) o += fmt(t + o, (int)sizeof t - o, "phone_address = %s\r\n", g_set.phone_address);
+  int res = g_set.resolution, fps = g_set.fps, sz = g_set.size, dpi = g_set.dpi, mic = g_set.mic, night = g_set.night, wire = g_set.wireless;
   if (o < 0) o = 0;
   if (o > (int)sizeof t) o = (int)sizeof t;
   path_of(w);
-  HANDLE h = CreateFileW(w, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  path_ext(tmp, L"settings.tmp");
+  path_ext(bak, L"settings.bak");
+  HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | 0x80000000u, 0);
   if (h == INVALID_HANDLE_VALUE) { DWORD err = GetLastError(); lock_out(&lk); LOGE("[settings] cannot be saved, error %u", err); return; }
-  WriteFile(h, t, (DWORD)o, &put, 0);
-  FlushFileBuffers(h);                                 /* the car may cut the power at any moment */
+  DWORD err = 0;
+  int wrote = WriteFile(h, t, (DWORD)o, &put, 0) && put == (DWORD)o;
+  if (!wrote) err = GetLastError();
+  if (!FlushFileBuffers(h) && wrote) { err = GetLastError(); wrote = 0; }                /* the car may cut the power at any moment */
   CloseHandle(h);
+  if (!wrote) { DeleteFileW(tmp); lock_out(&lk); LOGE("[settings] cannot be saved, error %u", err); return; }
+  DeleteFileW(bak);
+  int had = ihu_file_exists(w);
+  if (had && !MoveFileW(w, bak)) { DWORD err = GetLastError(); DeleteFileW(tmp); lock_out(&lk); LOGE("[settings] cannot be saved, error %u", err); return; }
+  if (!MoveFileW(tmp, w)) { DWORD err = GetLastError(); if (had) MoveFileW(bak, w); DeleteFileW(tmp); lock_out(&lk); LOGE("[settings] cannot be saved, error %u", err); return; }
+  if (had) DeleteFileW(bak);
   lock_out(&lk);
-  LOG("[settings] picture %d at %d, size %d%%, dpi %d, microphone %d, night %d, wireless %d", g_set.resolution, g_set.fps, g_set.size, g_set.dpi, g_set.mic, g_set.night, g_set.wireless);
+  LOG("[settings] picture %d at %d, size %d%%, dpi %d, microphone %d, night %d, wireless %d", res, fps, sz, dpi, mic, night, wire);
 }

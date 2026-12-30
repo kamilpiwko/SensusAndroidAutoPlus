@@ -16,7 +16,8 @@ volatile unsigned log_count;
 static lock lk;
 static char *mem;
 static volatile u32 put_at, on_disk;
-static u32 got_at, lost, written;
+static u32 got_at, lost;
+static volatile u32 written;
 static wchar_t dir[300], file[340], sample_file[340], pattern[340];
 static int stem;                                       /* letters before the number in the names of our files */
 static HANDLE out = INVALID_HANDLE_VALUE;
@@ -43,13 +44,14 @@ void log_line(int level, const char *f, ...)
     int i = 0;
     for (; t[head + i] && i < 199; i++) to[i] = t[head + i];
     to[i] = 0;
-    log_count++;
+    __atomic_add_fetch(&log_count, 1, __ATOMIC_RELEASE);
   }
-  if ((level != AA_DETAIL || written < FILE_MOST) && written < 2 * FILE_MOST) {
+  u32 wr = __atomic_load_n(&written, __ATOMIC_ACQUIRE);
+  if ((level != AA_DETAIL || wr < FILE_MOST) && wr < 2 * FILE_MOST) {
     t[n++] = '\r'; t[n++] = '\n';
     if (ROOM - (put_at - got_at) < (u32)n) lost++;
     else for (int i = 0; i < n; i++) mem[(put_at + (u32)i) % ROOM] = t[i];
-    if (ROOM - (put_at - got_at) >= (u32)n) put_at += (u32)n;
+    if (ROOM - (put_at - got_at) >= (u32)n) __atomic_store_n(&put_at, put_at + (u32)n, __ATOMIC_RELEASE);
   }
   lock_out(&lk);
 }
@@ -68,9 +70,9 @@ int log_tail(char *to, int cap, int lines)
 void log_flush(void)
 {
   if (!started || !wake) return;
-  u32 to = put_at, t = GetTickCount();
+  u32 to = __atomic_load_n(&put_at, __ATOMIC_ACQUIRE), t = GetTickCount();
   SetEvent(wake);
-  while ((int)(on_disk - to) < 0 && GetTickCount() - t < 500) Sleep(5);
+  while ((int)(__atomic_load_n(&on_disk, __ATOMIC_ACQUIRE) - to) < 0 && GetTickCount() - t < 500) Sleep(5);
 }
 
 static void to_disk(void)
@@ -100,12 +102,12 @@ static void to_disk(void)
     }
     if (!n) {
       if (wrote_any && out != INVALID_HANDLE_VALUE) FlushFileBuffers(out);
-      if (has_upto) { __sync_synchronize(); on_disk = last_upto; }
+      if (has_upto) __atomic_store_n(&on_disk, last_upto, __ATOMIC_RELEASE);
       return;
     }
     applog_write(piece, n);
     if (out != INVALID_HANDLE_VALUE) { WriteFile(out, piece, n, &put, 0); wrote_any = 1; }
-    written += n; drained += n;
+    __atomic_add_fetch(&written, n, __ATOMIC_RELEASE); drained += n;
     last_upto = upto; has_upto = 1;
   }
 }
@@ -125,7 +127,7 @@ static int fetch(const wchar_t *stick, const wchar_t *name, const wchar_t *as)
     LOG("[stick] %d settings understood", settings_text(b, n));
     ihu_free(b);
     settings_save();
-    settings_taken++;                                  /* the page, which may be up already, shows them */
+    __atomic_add_fetch(&settings_taken, 1, __ATOMIC_RELEASE);                                  /* the page, which may be up already, shows them */
     return 1;
   }
   wsprintfW(w, L"%s%s", g_data, as);

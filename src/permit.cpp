@@ -25,19 +25,26 @@ void permit_start()
   __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
 }
 
-void permit_beat() { if (ready) pump.tick(GetTickCount()); }
-void permit_stop() { if (ready) pump.close(); }
+void permit_beat() { if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) pump.tick(GetTickCount()); }
+void permit_stop() { if (__atomic_exchange_n(&ready, 0, __ATOMIC_ACQ_REL)) pump.close(); }
 
 /* host: "1.2.3.4", registered as https on port 443 (the form that is known to work on a car), or "1.2.3.4:5277"; "" gives it back.
  * 1: accepted. Never to be called on the window's thread. */
 extern "C" int permit_ask(const char *host)
 {
-  unsigned i = 0, seq = block.want + 1;
   if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return 0;
+  for (u32 t = GetTickCount(); PERMIT_LOAD(block.done) != PERMIT_LOAD(block.want); Sleep(20)) {
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return 0;
+    if (GetTickCount() - t > 4000) { LOGE("[net] previous registration still pending"); return 0; }
+  }
+  unsigned i = 0, seq = PERMIT_LOAD(block.want) + 1;
   for (; host[i] && i < sizeof block.host - 1; i++) block.host[i] = host[i];
   block.host[i] = 0;
   PERMIT_STORE(block.want, seq);
-  for (u32 t = GetTickCount(); PERMIT_LOAD(block.done) != seq; Sleep(20)) if (GetTickCount() - t > 4000) { LOGE("[net] no answer about the registration"); return 0; }
+  for (u32 t = GetTickCount(); PERMIT_LOAD(block.done) != seq; Sleep(20)) {
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return 0;
+    if (GetTickCount() - t > 4000) { LOGE("[net] no answer about the registration"); return 0; }
+  }
   if (host[0]) LOG("[net] registration: %s", block.text);
   return block.state == PERMIT_READY;
 }
