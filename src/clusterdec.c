@@ -79,7 +79,7 @@ int clusterdec_push(const u8 *p, u32 n, cluster_picture *out)
   h264_picture got;
   if (!slices) { h264_decode(in, (int)fill, &got); if (h264_dead()) return failed("bad parameter sets"); return 0; }
   if (waiting && (!key || other)) return -1;
-  if (h264_decode(in, (int)fill, &got) != 1) return failed("a broken picture");
+  if (h264_decode(in, (int)fill, &got) != 1 || !got.y || !got.u || !got.v || got.w <= 0 || got.h <= 0) return failed("a broken picture");
   waiting = 0;
   *out = (cluster_picture){got.y, got.u, got.v, got.y_row, got.uv_row, got.w, got.h};
   return 1;

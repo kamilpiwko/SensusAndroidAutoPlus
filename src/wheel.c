@@ -111,7 +111,7 @@ static DWORD wheel_thread(void *unused)
     if (t != type && same >= (t == HELD && !down ? 4u : 1u)) {
       type = t;
       if (t <= RELEASED && seen++ < 60) LOG("[wheel] the voice button is %s", what[t]);
-      if (t == PRESSED) down = GetTickCount() | 1;
+      if (t == PRESSED) { u32 dt = GetTickCount(); down = dt ? dt : 1; }
       else if (t == HELD && (!down || GetTickCount() - down > 500)) {
         if (!down) LOG("[wheel] its press was not seen");
         int r = session_voice();

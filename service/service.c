@@ -142,7 +142,7 @@ static void take_from_car(void)
   if (burnt && !WaitForSingleObject(burnt, 0)) { say("the car's own Android Auto has the phone. The last time one was taken from it, the program ended within a minute: it is left to the car"); return; }
   mark(1);
   int r = DeviceIoControl(aoa, RESET, &one, 4, 0, 0, &got, 0);
-  __atomic_store_n(&reset_at, GetTickCount() | 1, __ATOMIC_RELEASE);
+  { u32 rt = GetTickCount(); __atomic_store_n(&reset_at, rt ? rt : 1, __ATOMIC_RELEASE); }
   say("the car's own Android Auto had the phone before this program was there: reset of the accessory, once: %d, error %u", r, GetLastError());
 }
 

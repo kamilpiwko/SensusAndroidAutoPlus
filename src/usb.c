@@ -329,7 +329,7 @@ static DWORD writer(void *unused)
         DWORD put = 0, t = GetTickCount();
         int ok, gone = 0;
         if (air) { int k = net_write(b + at, n - at); gone = k < 0; ok = !gone; if (k > 0) put = (DWORD)k; }
-        else { write_at = t | 1; ok = WriteFile(aoa, b + at, (DWORD)(n - at), &put, 0); }
+        else { write_at = t ? t : 1; ok = WriteFile(aoa, b + at, (DWORD)(n - at), &put, 0); }
         DWORD e = GetLastError(), took = GetTickCount() - t;
         write_at = 0;
         if (ok) wrote_at = GetTickCount();

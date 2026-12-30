@@ -146,7 +146,7 @@ static void on_event(void *c, int e, int a, int b, const char *t)
     LOG("[session] the map %s", a ? "starts" : "stops");
     if (!map_ours) { map_start(a && g_set.map && !car_small_display()); break; }
     if (__atomic_load_n(&map_over, __ATOMIC_ACQUIRE)) break;
-    map_quiet = a ? 0 : GetTickCount() | 1;            /* session_tick ends it: when a whole picture is asked for, it stops and starts at once */
+    { u32 mt = GetTickCount(); map_quiet = a ? 0 : (mt ? mt : 1); }            /* session_tick ends it: when a whole picture is asked for, it stops and starts at once */
     if (a) cluster_start(AA_MAP_W, AA_MAP_H, (AA_MAP_W - CLUSTER_W) / 2, 0, CLUSTER_W, CLUSTER_H);
     break;
   case AA_EV_AUDIO: sound_stream(a, b); break;

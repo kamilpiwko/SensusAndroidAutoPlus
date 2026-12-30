@@ -521,8 +521,9 @@ static void send_layout(aa *s)
   pb_init(&u, b2, sizeof b2); pb_sub(&u, 1, &m); if (themed(s)) pb_int(&u, 4, th);      /* the theme with it each time, and by itself at dusk and dawn */
   pb_init(&w, b, sizeof b); pb_sub(&w, 1, &u);
   send_pb(s, CH_VIDEO, S_LAYOUT, &w);
-  if (th != s->theme_told) { s->theme_at = now | 1; say(s, AA_INFO, "[aa] the phone is asked to draw its bars %s", th == 2 ? "dark" : "light"); }
-  s->below_told = s->below; s->theme_told = th; s->layout_at = now | 1; s->sent_at = now;
+  u32 nz = now ? now : 1;
+  if (th != s->theme_told) { s->theme_at = nz; say(s, AA_INFO, "[aa] the phone is asked to draw its bars %s", th == 2 ? "dark" : "light"); }
+  s->below_told = s->below; s->theme_told = th; s->layout_at = nz; s->sent_at = now;
   say(s, AA_INFO, "[aa] a new layout for the phone: %d lines less at the bottom", s->below);
 }
 void aa_layout(aa *s, int below) { s->below = below; if (live(s)) send_layout(s); }
@@ -580,7 +581,7 @@ static void on_stream(aa *s, int ch, int id, const u8 *p, u32 n)
     } else if (ch == CH_MAP) s->host.map(s->host.ctx, p, n, id == S_CONFIG_DATA);
     else if (stream >= 0 && stream < AA_STREAMS) {
       s->n.audio_bytes[stream] += n;
-      if (ch == CH_MEDIA && s->n.music_kind == AAC_ADTS) { if (id == S_DATA) s->host.aac(s->host.ctx, p, n); }      /* its settings are in every frame's header */
+      if (ch == CH_MEDIA && s->n.music_kind == AAC_ADTS) { if (id == S_DATA && s->host.aac) s->host.aac(s->host.ctx, p, n); }      /* its settings are in every frame's header */
       else if (id == S_DATA) s->host.audio(s->host.ctx, stream, p, n);
       ack(s, ch, 1);
     }
@@ -1085,7 +1086,7 @@ static void touch(aa *s, int ch, int wide, int high, int action, int index, cons
   pb_u64(&w, 1, input_time(s) * (s->conf.touch_micros ? 1 : 1000));      /* nanoseconds, see aa_config */
   pb_sub(&w, 3, &v);
   send_pb(s, ch, I_REPORT, &w);
-  if (action != AA_MOVE && s->n.touches++ < 40) say(s, AA_DETAIL, "[aa] > %stouch %s %d of %d at %d,%d", ch == CH_INPUT ? "" : "map ", action == AA_DOWN || action == AA_DOWN_MORE ? "down" : "up", index, n, p[index < n ? index : 0].x, p[index < n ? index : 0].y);
+  if (action != AA_MOVE && s->n.touches++ < 40) say(s, AA_DETAIL, "[aa] > %stouch %s %d of %d at %d,%d", ch == CH_INPUT ? "" : "map ", action == AA_DOWN || action == AA_DOWN_MORE ? "down" : "up", index, n, p[index >= 0 && index < n ? index : 0].x, p[index >= 0 && index < n ? index : 0].y);
 }
 
 void aa_touch(aa *s, int action, int index, const aa_point *p, int n) { touch(s, CH_INPUT, s->conf.touch_w, s->conf.touch_h, action, index, p, n); }
@@ -1133,7 +1134,7 @@ void aa_audio_focus(aa *s, int state, int by_itself)
 void aa_mic(aa *s, const short *pcm, int samples)
 {
   static u8 b[8 + 4096];
-  if (!live(s) || !s->mic_open || samples <= 0 || samples * 2 > 4096) return;
+  if (!live(s) || !s->mic_open || samples <= 0 || samples > 2048) return;
   u32 now = s->host.ms(s->host.ctx);
   /* The phone is behind: this piece is left out. After a second without an answer, on again. Only for a phone that has shown that it
    * does confirm what it gets: one that never does must not lose what is said. */

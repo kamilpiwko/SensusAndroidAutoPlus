@@ -38,8 +38,12 @@ static void c_append(const br_x509_class **c, const unsigned char *p, size_t n)
 {
   tls *t = T_CHECK(c);
   if (t->certs != 1) return;
-  if (t->cert_len + n <= sizeof t->cert) memcpy(t->cert + t->cert_len, p, n);
-  t->cert_len += (u32)n;
+  if (t->cert_len <= sizeof t->cert && n <= sizeof t->cert - t->cert_len) {
+    memcpy(t->cert + t->cert_len, p, n);
+    t->cert_len += (u32)n;
+  } else {
+    t->cert_len = (u32)(sizeof t->cert) + 1;
+  }
 }
 static void c_end_cert(const br_x509_class **c) { (void)c; }
 static unsigned c_end_chain(const br_x509_class **c)

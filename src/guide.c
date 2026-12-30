@@ -266,7 +266,7 @@ int guide_ask(void)
   return r == 0;
 }
 int guide_reply(void) { return __atomic_load_n(&reply, __ATOMIC_ACQUIRE); }
-void guide_refused(void) { refused_at = GetTickCount() | 1; }
+void guide_refused(void) { u32 rt = GetTickCount(); refused_at = rt ? rt : 1; }
 void guide_give_back(void)
 {
   if (!__atomic_exchange_n(&held, 0, __ATOMIC_ACQ_REL)) return;

@@ -34,9 +34,9 @@ static int fetch(HANDLE f, u32 list, u32 data, u32 size, int sign, u8 *to)
   static u8 p[256 * 256];
   u32 at;
   u8 head[8];
-  if (number[sign] * 4u + 4 > list || !part(f, 32 + number[sign] * 4u, &at, 4) || at == 0xFFFFFFFFu || at > size || data + at > size || !part(f, data + at, head, 8)) return 0;
+  if (number[sign] * 4u + 4 > list || !part(f, 32 + number[sign] * 4u, &at, 4) || at == 0xFFFFFFFFu || at > size - data || 8u > size - data - at || !part(f, data + at, head, 8)) return 0;
   int w = head[0] | head[1] << 8, h = head[2] | head[3] << 8, most = w > h ? w : h;
-  if (head[4] != 1 || head[5] != 0x48 || w < 8 || h < 8 || w > 256 || h > 256 || !part(f, data + at + 8, p, (u32)(w * h))) return 0;
+  if (head[4] != 1 || head[5] != 0x48 || w < 8 || h < 8 || w > 256 || h > 256 || (u32)(w * h) > size - data - at - 8u || !part(f, data + at + 8, p, (u32)(w * h))) return 0;
   if (sign >= AA_SIGN_LEFT && sign <= AA_SIGN_U_RIGHT && leads(p, w, h) != (sign % 2 ? 1 : -1)) return 0;
   for (int y = 0; y < CAR_SIGN; y++) for (int x = 0; x < CAR_SIGN; x++) {      /* as large as it fits, in the middle; each point the mean of 16 */
     u32 sum = 0;
@@ -59,7 +59,7 @@ const u8 *car_sign(int sign)
     HANDLE f = old_unit() ? INVALID_HANDLE_VALUE : CreateFileW(PLACE, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     if (f != INVALID_HANDLE_VALUE) {
       u32 size = GetFileSize(f, 0);
-      if (part(f, 0, head, 32) && head[0] == 32 && head[2] == 32 && head[3] < size && head[4] < size && head[4] >= 32 + head[3])
+      if (size != 0xFFFFFFFFu && size >= 32 && part(f, 0, head, 32) && head[0] == 32 && head[2] == 32 && head[3] <= size - 32 && head[4] <= size && head[4] >= 32 + head[3])
         for (int i = 1; i < AA_SIGNS; i++) if (number[i]) n += there[i] = (u8)fetch(f, head[3], head[4], size, i, picture[i]);
       CloseHandle(f);
     }

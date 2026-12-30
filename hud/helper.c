@@ -201,13 +201,14 @@ static int ask_to_draw(int hud_kind, int dim)
   ints(lanes, 1, 16, 385, 0); ints(lanes, 2, 16, 1, 0); for (int i = 3; i < 8; i++) lanes[i] = 0;
   ints(lanes, 8, 16, 0, 0); ints(lanes, 9, 16, 0, 0); bools(lanes, 10); bools(lanes, 11); set_byte(lanes, 48, 0);
   if (next.dim_lanes) {
-    int n = t->lanes > 8 ? 8 : t->lanes;               /* where the car's own HMI has them put, with nothing beside them */
+    int count = t->lanes < 0 ? 0 : t->lanes > HUD_LANES ? HUD_LANES : t->lanes;
+    int n = count > 8 ? 8 : count;                   /* where the car's own HMI has them put, with nothing beside them */
     images[1] = 2;
     set_int(images, 2, 0, next.dim_lanes); set_bool(images, 5, 0, 1); set_int(images, 2, 1, next.hud_lanes); set_bool(images, 5, 1, 1);
     set_int(lanes, 1, 0, (dim == 1 ? 252 : 378) - 30 * n); set_int(lanes, 2, 0, dim == 1 ? 46 : 1);
     set_int(lanes, 1, 1, (hud_kind == 4 ? 17 : 12) * (8 - n)); set_int(lanes, 2, 1, 0);
-    lanes[3] = (u32)t->lanes; set_byte(lanes, 48, t->lanes_left);
-    for (int i = 0; i < t->lanes; i++) { set_int(lanes, 8, i, t->open[i]); set_int(lanes, 9, i, t->take[i]); set_bool(lanes, 10, i, t->best[i]); }
+    lanes[3] = (u32)count; set_byte(lanes, 48, t->lanes_left);
+    for (int i = 0; i < count; i++) { set_int(lanes, 8, i, t->open[i]); set_int(lanes, 9, i, t->take[i]); set_bool(lanes, 10, i, t->best[i]); }
   }
   CALL(int (*)(void *, void *, void *, void *, void *, int), car->draw)(sign, images, road, leave, lanes, 0);
   for (int i = 4; i >= 0; i--) CALL(void (*)(void *), car->drop[i])(objs[i]->body);
@@ -276,7 +277,7 @@ static int have_of(const drawn *d, u32 keeper)         /* What there is of it. T
   return have;
 }
 
-static u32 asked, sent_at, lost_signs;                 /* the turn that was given to be drawn; when something was shown last */
+static u32 asked, sent_at, lost_signs, shown_cross;    /* the turn that was given to be drawn; when something was shown last */
 static int sent, sent_have;
 static u32 idle_at;                                    /* the display could not be told anything: when that was */
 static hud_turn said;                                  /* the words that are shown */
@@ -301,7 +302,7 @@ static void work(void *unused)
   if (!want) {
     if (sent && !show(0, -1, dim)) return;             /* again with the next event */
     if (sent || waiting) { in_car = 1; CALL(int (*)(int), car->forget)(ROUTE); in_car = 0; }
-    sent = sent_have = 0; asked = waiting = lost_signs = 0; cur.cross = next.cross = 0;
+    sent = sent_have = 0; asked = waiting = lost_signs = shown_cross = 0; cur.cross = next.cross = 0;
     __atomic_store_n(&share->shown, 0, __ATOMIC_RELEASE);
     return;
   }
@@ -337,7 +338,7 @@ static void work(void *unused)
   if (!show(cur.cross ? &cur : 0, have, dim)) return;
   memcpy(&said, &now, sizeof now); sent_at = t; sent_have = have; share->areas++;
   __atomic_store_n(&share->shown, have & MAIN ? 2 : 1, __ATOMIC_RELEASE);
-  if (have & MAIN) waiting = next.cross != 0;          /* with a sign that is shown the car forgets those before it */
+  if ((have & MAIN) && cur.cross != shown_cross) { shown_cross = cur.cross; waiting = next.cross != 0; }      /* with a sign that is shown the car forgets those before it */
 }
 static int cleared;
 static void clear_only(void *unused)                   /* after a fault: one call, with nothing that is not needed for it */

@@ -414,7 +414,7 @@ static DWORD dim_thread(void *unused)
     if (map_shown()) map_seen = GetTickCount();
     int o = __atomic_load_n(&sound_ours, __ATOMIC_ACQUIRE);
     if (!g_set.map || u.stage != AA_RUNNING || (map_file[0] && GetTickCount() - map_seen > 3000)) { map_file[0] = 0; map_at = 0; }      /* a stream that begins anew has none for a moment */
-    else if (map_shown() && (g_set.map == 2 || !(g_set.display == 2 && u.guiding)) && (!map_at || GetTickCount() - map_at >= (o ? MAP_EVERY : 4 * MAP_EVERY))) { map_at = GetTickCount() | 1; take_map(); }
+    else if (map_shown() && (g_set.map == 2 || !(g_set.display == 2 && u.guiding)) && (!map_at || GetTickCount() - map_at >= (o ? MAP_EVERY : 4 * MAP_EVERY))) { u32 mt = GetTickCount(); map_at = mt ? mt : 1; take_map(); }
     kind = wanted(&now, &u);
     if (o != ours) { ours = o; if (o) __atomic_store_n(&again, 1, __ATOMIC_RELEASE); LOG("[dim] the sound is %s: the car shows %s", o ? "ours" : "another's", o ? "what we give" : "that one"); }
     if (__atomic_exchange_n(&again, 0, __ATOMIC_ACQ_REL)) { if (kind) memset(&shown, 1, 1); }      /* the car may have shown another's meanwhile */

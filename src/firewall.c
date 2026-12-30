@@ -11,7 +11,7 @@ typedef struct { fw_guid field; u32 match; fw_value value; } fw_cond;           
 typedef struct {
   fw_guid key; const wchar_t *name, *text; u32 flags; const void *provider; u32 blob[2];
   fw_guid layer, sublayer; fw_value weight; u32 nconds; fw_cond *conds; u32 action; fw_guid callout;
-  u32 pad; u32 context[4]; void *reserved; u32 pad2; u32 id[2]; fw_value effective;
+  u32 pad; u32 context[4]; void *reserved; u32 pad2; u64 id; fw_value effective;
 } fw_filter;
 typedef struct { fw_guid key; const wchar_t *name, *text; u32 flags; const void *provider; u32 blob[2]; u16 weight, pad; } fw_sublayer;
 typedef struct { fw_guid key; const wchar_t *name, *text; u32 flags, wait, pid; const void *sid; const wchar_t *user; BOOL kernel; } fw_session;
@@ -29,7 +29,7 @@ int firewall_permit(int port)                          /* outgoing TCP to this p
   typedef DWORD (*close_fn)(HANDLE);
   typedef DWORD (*layer_fn)(HANDLE, const fw_sublayer *, void *);
   typedef DWORD (*filter_fn)(HANDLE, const fw_filter *, void *, void *);
-  static const u32 high[2] = { 0xffffffffu, 0xffffffffu };
+  static const u64 high = 0xffffffffffffffffull;
   static const wchar_t name[] = L"AAProdigy";
   static HANDLE engine;                                /* open: the rule is in force */
   if (engine) return 0;
@@ -43,7 +43,7 @@ int firewall_permit(int port)                          /* outgoing TCP to this p
   static fw_sublayer layer;
   static fw_filter rule;
   static fw_cond when[2];
-  u32 id[2] = { 0, 0 };
+  u64 id = 0;
   memset(&session, 0, sizeof session); memset(&layer, 0, sizeof layer); memset(&rule, 0, sizeof rule); memset(when, 0, sizeof when);
   session.name = session.text = name; session.flags = 1;     /* dynamic */
   DWORD e = open_it(0, 10, 0, &session, &engine);
@@ -57,12 +57,12 @@ int firewall_permit(int port)                          /* outgoing TCP to this p
     rule.name = rule.text = name;
     rule.flags = 8;
     rule.layer = LAYER_CONNECT_V4; rule.sublayer = OUR_SUBLAYER;
-    rule.weight.type = 4; rule.weight.v.p = high;
+    rule.weight.type = 4; rule.weight.v.p = &high;
     rule.nconds = 2; rule.conds = when;
     rule.action = 0x1002;
-    e = add_rule(engine, &rule, 0, id);
+    e = add_rule(engine, &rule, 0, &id);
   }
-  LOG("[net] leave for connections to port %d: %x (0 is good), rule %u", port, e, id[0]);
+  LOG("[net] leave for connections to port %d: %x (0 is good), rule %u", port, e, (u32)id);
   if (e) { close_it(engine); engine = 0; }
   return (int)e;
 }

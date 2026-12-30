@@ -305,7 +305,7 @@ static int add(int s, int *mix, int frames, u32 rate, int level)
   u32 out = r->out;                                    /* told to the other thread once for all the frames, not sample by sample */
   for (int i = 0; i < frames; i++) {
     if (have < 2) {
-      r->playing = 0; ring_set_out(r, ring_in(r)); r->dry = r->on ? GetTickCount() | 1 : 0;
+      { u32 dt = GetTickCount(); r->playing = 0; ring_set_out(r, ring_in(r)); r->dry = r->on ? (dt ? dt : 1) : 0; }
       if (r->on && r->gaps++ < 40) LOGD("[sound] %s: nothing more to play at the moment", names[s]);
       return 1;
     }
