@@ -57,19 +57,26 @@ static volatile int taking;                            /* the picture thread has
 /* ---- how long a picture is on its way through the unit: measured at every step and written to the log, so that nobody has to guess ----
  * A picture is known again where it comes out of the decoder by the time it was given with. All of it under lk. */
 typedef struct { u32 key, came, given, out, kept, touch, draw, drawn; } way;
-static way lag_in[16], lag_now, pic_way[3], on_way;
+enum { LAG_IN = 32 };
+static way lag_in[LAG_IN], lag_now, pic_way[3], on_way;
 static u32 lag_n, last_came, touched_at, answer_to, answer_came;      /* answer: the finger, and when the picture after it came. Kept until a picture is drawn, which may be a later one */
 static int on_way_set;
 static u32 lag_key(u32 ts) { return ts * 1000u; }      /* the lower half of the time in microseconds, as the decoder gets it */
 void video_touched(void)                               /* a finger has come down. Does the picture stand still, then the phone's next one is its answer */
 {
   u32 t = GetTickCount();
-  lock_in(&lk); touched_at = t - last_came > 150 ? t | 1 : 0; lock_out(&lk);
+  lock_in(&lk); touched_at = t - last_came > 150 ? (t ? t : 1) : 0; lock_out(&lk);
 }
 void video_drawn(u32 from, u32 to)                     /* the drawing thread, after video_take: that picture was given to OpenGL between these two */
 {
   lock_in(&lk);
-  if (showing >= 0) { on_way = pic_way[showing]; on_way.draw = from; on_way.drawn = to; on_way.touch = answer_to; on_way.key = answer_came; answer_to = 0; on_way_set = 1; }
+  if (showing >= 0) {
+    u32 prev_touch = on_way_set ? on_way.touch : 0, prev_key = on_way_set ? on_way.key : 0;
+    on_way = pic_way[showing]; on_way.draw = from; on_way.drawn = to;
+    if (answer_to) { on_way.touch = answer_to; on_way.key = answer_came; answer_to = 0; }
+    else { on_way.touch = prev_touch; on_way.key = prev_key; }
+    on_way_set = 1;
+  }
   lock_out(&lk);
 }
 void video_swapped(void)                               /* the window's thread: what was drawn is on the screen now */
@@ -84,7 +91,7 @@ void video_swapped(void)                               /* the window's thread: w
   for (int i = 0; i < 7; i++) { if ((int)step[i] < 0) step[i] = 0; sum[i] += step[i]; if (step[i] > most[i]) most[i] = step[i]; }
   if (w.came) known++;
   if (w.touch && (lines++ < 40 || lines % 10 == 0))
-    LOG("[lag] a finger on a still picture: the phone's next picture came %u ms later, and was on the screen %u ms after that", w.key - (w.touch & ~1u), t - w.key);
+    LOG("[lag] a finger on a still picture: the phone's next picture came %u ms later, and was on the screen %u ms after that", w.key - w.touch, t - w.key);
   if (++n < 300) return;
   u32 k = known ? known : 1;
   LOG("[lag] 300 pictures, ms on average/at most: waiting for the decoder %u/%u, in the decoder %u/%u, taken over %u/%u, until Qt draws %u/%u, OpenGL %u/%u, to the screen %u/%u; all of it, from the phone's bytes to the screen, %u/%u (%u known again)",
@@ -96,7 +103,7 @@ void video_push(const u8 *p, u32 n, u32 ts, int config)
 {
   lock_in(&lk);
   if (!config) {
-    way *w = &lag_in[lag_n++ % 16];
+    way *w = &lag_in[lag_n++ % LAG_IN];
     memset(w, 0, sizeof *w);
     w->key = lag_key(ts); w->came = last_came = GetTickCount(); if (!w->came) w->came = last_came = 1;
     if (touched_at && w->came - touched_at < 2000) w->touch = touched_at;
@@ -349,7 +356,7 @@ static int give(const u8 *a, u32 an, const u8 *b, u32 bn, u32 ts)
   u32 at = 0, all = an + bn;
   u64 us = (u64)ts * 1000u;
   way w = { 0 };
-  lock_in(&lk); for (int i = 0; i < 16; i++) if (lag_in[i].came && lag_in[i].key == (u32)us && !lag_in[i].given) { lag_in[i].given = GetTickCount(); w = lag_in[i]; } lock_out(&lk);
+  lock_in(&lk); for (int i = 0; i < LAG_IN; i++) if (lag_in[i].came && lag_in[i].key == (u32)us && !lag_in[i].given) { lag_in[i].given = GetTickCount(); w = lag_in[i]; break; } lock_out(&lk);
   if (other) { if (!give_other(a, an, b, bn)) return 0; fed++; fed_bytes += all; return 1; }
   if (plane) { if (an) graph30_give(a, an); if (w.came) graph30_when(w.came, ts, w.touch); graph30_give(b, bn); fed++; fed_bytes += all; return 1; }
   while (at < all) {
@@ -602,6 +609,7 @@ static void keep_from(const u8 *y, const u8 *uv, u32 row, void *(*copy)(void *, 
     } else top = bottom = 0;                           /* the same picture again */
   }
   lock_in(&lk);
+  if (!wanted) { lock_out(&lk); return; }
   int follows = same && newest == before;              /* nobody has put the pictures aside meanwhile */
   pic_w = (int)w; pic_h = (int)h; newest = to; is_fresh = 1;
   pic_seq[to] = ++seq_now;
@@ -694,11 +702,13 @@ static DWORD taker(void *unused)
       else if (out_got != out_put) {
         b = out_full[out_got++ % 64]; d = dec; __atomic_store_n(&taking, b && d, __ATOMIC_RELEASE);
         memset(&lag_now, 0, sizeof lag_now);
-        int at = -1;                                   /* by its time, or, from a decoder that does not give the time back, the one that has been inside the longest */
-        if (b) for (int i = 0; i < 16; i++) if (lag_in[i].came && lag_in[i].given && lag_in[i].key == b->time_lo) at = i;
-        if (b && at < 0) for (u32 i = lag_n - 16; i != lag_n && at < 0; i++) if (lag_in[i % 16].came && lag_in[i % 16].given) at = (int)(i % 16);
-        if (at >= 0) { lag_now = lag_in[at]; lag_in[at].came = 0; if (lag_now.touch) { answer_to = lag_now.touch; answer_came = lag_now.came; } }
-        lag_now.out = GetTickCount();
+        if (b && b->filled) {
+          int at = -1;                                 /* by its time, or, from a decoder that does not give the time back, the one that has been inside the longest */
+          for (int i = 0; i < LAG_IN; i++) if (lag_in[i].came && lag_in[i].given && lag_in[i].key == b->time_lo) { at = i; break; }
+          if (at < 0) for (u32 i = lag_n - LAG_IN; i != lag_n && at < 0; i++) if (lag_in[i % LAG_IN].came && lag_in[i % LAG_IN].given) at = (int)(i % LAG_IN);
+          if (at >= 0) { lag_now = lag_in[at]; lag_in[at].came = 0; if (lag_now.touch) { answer_to = lag_now.touch; answer_came = lag_now.came; } }
+          lag_now.out = GetTickCount();
+        }
       }
       int newer = picture_mode && out_got != out_put;   /* another has come out already: this one would only be shown late */
       lock_out(&lk);
@@ -785,6 +795,8 @@ void video_start(int w, int h, int x, int y, int cw, int ch)
   lock_in(&lk);
   want.w = w; want.h = h; want.x = x; want.y = y; want.cw = cw; want.ch = ch;
   slot_out = slot_in; slots_full = 0; wanted = 1; asked++;
+  memset(lag_in, 0, sizeof lag_in); memset(&lag_now, 0, sizeof lag_now);
+  lag_n = touched_at = answer_to = answer_came = 0; on_way_set = 0;
   lock_out(&lk);
   SetEvent(work);
 }
@@ -792,7 +804,11 @@ void video_start(int w, int h, int x, int y, int cw, int ch)
 void video_stop(void)
 {
   if (!work) return;
-  lock_in(&lk); wanted = 0; asked++; lock_out(&lk);
+  lock_in(&lk);
+  wanted = 0; asked++;
+  memset(lag_in, 0, sizeof lag_in); memset(&lag_now, 0, sizeof lag_now);
+  lag_n = touched_at = answer_to = answer_came = 0; on_way_set = 0;
+  lock_out(&lk);
   SetEvent(work);
 }
 

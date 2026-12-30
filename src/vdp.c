@@ -87,22 +87,36 @@ static void look_for_freed(void)
   }
 }
 
-/* the oldest piece still in use, or -1 */
-static int oldest(void)
+static int overlaps(u32 a, u32 alen, u32 b, u32 blen)
 {
-  int k = -1;
-  for (int i = 0; i < PIECES; i++) if (piece[i].order && (k < 0 || piece[i].order < piece[k].order)) k = i;
-  return k;
+  if (!alen || !blen) return 0;
+  return a < b ? b - a < alen : a - b < blen;
+}
+static int any_in_range(int list, u32 from, u32 n)
+{
+  const volatile u32 *tbl = (const volatile u32 *)VIRT(list_at);
+  for (int i = 0; i < PIECES; i++) {
+    if (!piece[i].order) continue;
+    if (list) {
+      u32 p_len = piece[i].last - piece[i].first + 1;
+      if (overlaps(piece[i].first, p_len, from, n)) return 1;
+    } else {
+      for (u32 j = piece[i].first; j <= piece[i].last; j++) {
+        u32 len = tbl[2 * j], addr = tbl[2 * j + 1];
+        if (addr >= ring_at && overlaps(addr - ring_at, len, from, n)) return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 /* waits until nothing in use lies in [from, from + n) of the ring or, if list is set, of the list */
 static int wait_free(int list, u32 from, u32 n)
 {
+  if (!n) return 1;
   for (u32 t = GetTickCount(); ; Sleep(2)) {
     look_for_freed();
-    int k = oldest();
-    u32 at = k < 0 ? list ? list_n : ring_n : list ? piece[k].first : ((u32 *)VIRT(list_at))[2 * piece[k].first + 1] - ring_at;
-    if (at < from || at >= from + n) return 1;
+    if (!any_in_range(list, from, n)) return 1;
     if (GetTickCount() - t > 1000) { LOGE("[vdp] the %s is not given back", list ? "list" : "ring"); return 0; }
   }
 }
@@ -221,7 +235,7 @@ void vdp_close(void)
 {
   u32 in[2] = { handle, 0 }, r[2] = { 0, 0 };
   DWORD got;
-  if (handle && cpm != INVALID_HANDLE_VALUE) { int ok = ask(CLOSE, in, 8, r, 8); LOG("[vdp] closed: %s, %x", ok ? "answered" : "no answer", r[0]); if (ok) left_open(0); }
+  if (handle && cpm != INVALID_HANDLE_VALUE) { int ok = ask(CLOSE, in, 8, r, 8); LOG("[vdp] closed: %s, %x", ok ? "answered" : "no answer", r[0]); if (ok && !r[0]) left_open(0); }
   handle = 0;
   if (cpm != INVALID_HANDLE_VALUE) CloseHandle(cpm);
   if (mem) DeviceIoControl(vdp, VDP_UNMAP, 0, 0, 0, 0, &got, 0);

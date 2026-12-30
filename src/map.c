@@ -21,7 +21,8 @@ static int lost;                                       /* pictures are left out 
 static int unpaid, asking;                             /* those left out are answered as well, or the phone waits for ever; and a whole one is asked for */
 static volatile int stream, on;                        /* stream: counts the beginnings and ends */
 static u8 bmp[MAP_BYTES];                              /* the newest picture */
-static int ready, fresh;
+static volatile int ready;
+static int fresh;
 static u8 settings_of[256];                            /* the stream's settings, for a decoder that starts anew */
 static u32 settings_n;
 static volatile int drawing;                           /* plane.c has the display */
@@ -89,8 +90,8 @@ static int take(const cluster_picture *p)
   }
   int any = lit > MAP_SIDE * MAP_SIDE / 50;            /* before the phone draws, and if it draws no map, all is black */
   lock_in(&lk);
-  if (any && (!ready || moved > MAP_SIDE * MAP_SIDE * 3)) { memcpy(bmp, next, sizeof bmp); fresh = 1; }     /* else the car would get the same once more */
-  ready = any;
+  if (any && (!__atomic_load_n(&ready, __ATOMIC_RELAXED) || moved > MAP_SIDE * MAP_SIDE * 3)) { memcpy(bmp, next, sizeof bmp); fresh = 1; }     /* else the car would get the same once more */
+  __atomic_store_n(&ready, any, __ATOMIC_RELEASE);
   lock_out(&lk);
   return any;
 }
@@ -113,7 +114,7 @@ static int live(const cluster_picture *p)
   int alone = g_set.song_alone && g_set.map_song, any = alone || lit(p, drawing), was = drawing;
   drawing = any && plane_draw(p, cluster_turn());
   if (was && !drawing) plane_close();                  /* also if it could not be drawn: the last picture does not stay on the display */
-  if (drawing) { lock_in(&lk); ready = 0; lock_out(&lk); }      /* the cover stays beside it */
+  if (drawing) { lock_in(&lk); __atomic_store_n(&ready, 0, __ATOMIC_RELEASE); lock_out(&lk); }      /* the cover stays beside it */
   return drawing ? 1 : any && !alone ? -1 : 0;         /* the map is not wanted as a still either, with the song alone */
 }
 
@@ -124,7 +125,7 @@ void map_end(void)                                     /* the app closes: wipe t
   for (int i = 0; i < 100 && plane_busy(); i++) Sleep(10);
 }
 
-int map_shown(void) { return ready; }
+int map_shown(void) { return __atomic_load_n(&ready, __ATOMIC_ACQUIRE); }
 int map_take(u8 *to)                                   /* 1: a new one */
 {
   if (!work) return 0;
@@ -174,7 +175,7 @@ static DWORD map_thread(void *unused)
         LOGE("[map] it is given up for this session: no whole picture comes");
         off = 1; if (dec) clusterdec_close();
         dec = 0; plane_close(); drawing = 0;
-        lock_in(&lk); ready = asking = 0; lock_out(&lk);
+        lock_in(&lk); __atomic_store_n(&ready, 0, __ATOMIC_RELEASE); asking = 0; lock_out(&lk);
         session_map(0);
       } else { asked_at = now; session_map_again(); }
     }
@@ -241,7 +242,7 @@ void map_start(int start)                              /* a stream begins or end
   if (!work || (!start && !on)) return;
   lock_in(&lk);
   drop_all();
-  on = start; ready = fresh = lost = unpaid = asking = 0; stream++;
+  on = start; __atomic_store_n(&ready, 0, __ATOMIC_RELEASE); fresh = lost = unpaid = asking = 0; stream++;
   lock_out(&lk);
   SetEvent(work);
 }

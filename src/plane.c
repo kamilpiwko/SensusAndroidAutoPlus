@@ -58,7 +58,7 @@ static void *piece[2];
 static u8 *mem[2];
 static u32 *copy[2];                                   /* what is in mem, in memory that is quick to read. 0: there was none left, all is written every time */
 static int filled[2];                                  /* copy says what is there */
-static struct { u32 n, waited, helped, ms, cpu; } cost;    /* since the last line in the log: pictures, ms before the buffer was free, stripes of rows by the second painter, ms of painting, and ms the processor worked at it */
+static struct { u32 n, waited, helped, ms, cpu, cpu_n; } cost;    /* since the last line in the log: pictures, ms before the buffer was free, stripes of rows by the second painter, ms of painting, and ms the processor worked at it */
 static struct { u32 line[W] __attribute__((aligned(64))), wide[1936] __attribute__((aligned(64))); u32 put, left, near; } desk[2];      /* one for each who paints; the memory is slow to write in small pieces */
 static u32 phys[2], cars[2];                           /* ours, and the car's */
 static volatile int ours;                              /* the display may be reading our memory */
@@ -333,7 +333,7 @@ static void let_go(void)                               /* the car's addresses fi
     if (!known || is_ours(a) || is_ours(b)) {          /* another's addresses are not touched */
       u32 na = 0, nb = 0;
       int fresh_cars = cars_own(&na, &nb, 0);
-      surface_box sb;
+      static surface_box sb;
       fresh_surface(&sb);
       int ok_info = 1;
       if (uncovered) {
@@ -408,7 +408,7 @@ static int open_it(void)
   if (!read_register(FIRST, &a) || !read_register(SECOND, &b) || a != cars[0] || b != cars[1]) return refuse("the display reads other addresses than the car's", a, b);
   LOG("[plane] the car's buffers are %x and %x", a, b);
   for (int i = 0; i < 2; i++) {
-    surface_box sb;
+    static surface_box sb;
     u32 at = 0;
     fresh_surface(&sb);
     piece[i] = f.reserve(W, H, &sb.s);
@@ -449,13 +449,14 @@ static u32 worked_ms(void)                             /* how long this thread h
 static struct {                                        /* one picture on its way into a buffer: made by paint, only read by those who paint its rows */
   const cluster_picture *p;
   u8 *to; u32 *was, *copy;                             /* the buffer; what is in it, 0: not known; where that is kept, 0: nowhere */
-  int turn, sized, still, left, top, ph, ox, oy, dw, dh, n, odd;
+  int turn, sized, still, is30, left, top, ph, ox, oy, dw, dh, n, odd;
   u32 frame;
 } job;
 static u16 from_x[W];                                  /* which of its points each point of the plane shows */
 static void paint_rows(int who, int first, int end)
 {
   const cluster_picture *p = job.p;
+  int is30 = job.is30;
   u32 *line = desk[who].line, *wide = desk[who].wide, put = 0, near = 0;
   for (int r = first; r < end; r++) {
     u8 *to = job.to + r * W * 4;
@@ -474,7 +475,7 @@ static void paint_rows(int who, int first, int end)
     }
     if (job.turn) strip_row(r, line, 0, W);
     u32 any = 0;
-    u64 other = !was || anyway ? ~0ull : on_30() ? row_moved(was, line, W, &any) : row_differs(was, line, W);
+    u64 other = !was || anyway ? ~0ull : is30 ? row_moved(was, line, W, &any) : row_differs(was, line, W);
     near += any;
     for (int g = 0; g < GROUPS; g++) {
       int from = g;
@@ -513,8 +514,15 @@ static void paint(int k, const cluster_picture *p, int turn)       /* the W x H 
   u32 look = turn ? strip_look() : 0;
   job.copy = copy[k]; job.p = p; job.to = mem[k]; job.was = filled[k] ? copy[k] : 0; job.turn = turn; job.sized = sized; job.frame = frames;
   job.still = look && job.was && look_in[k] == look;
+  job.is30 = on_30();
   job.left = left; job.top = top; job.ph = ph; job.ox = ox; job.oy = oy; job.dw = fit_dw; job.dh = fit_dh; job.n = n; job.odd = odd;
-  if (on_30()) cost.helped += bands_paint(paint_rows, H); else paint_rows(0, 0, H);
+  if (job.is30) {
+    u32 h = bands_paint(paint_rows, H);
+    if (bands_died()) {
+      job.was = 0; job.still = 0;
+      paint_rows(0, 0, H);
+    } else cost.helped += h;
+  } else paint_rows(0, 0, H);
   filled[k] = copy[k] != 0; look_in[k] = look;
 }
 
@@ -538,9 +546,13 @@ int plane_draw(const cluster_picture *p, int turn)     /* 0: it does not work, n
     t = GetTickCount();
   }
   if (frames && t - last_at < REST) { cost.waited += REST - (t - last_at); Sleep(REST - (t - last_at)); }      /* the other buffer may be on the display still */
-  u32 begun = GetTickCount(), worked = worked_ms();
+  int is30 = on_30();
+  int sample_cpu = is30 && (cost.n & 7u) == 0;
+  u32 begun = GetTickCount(), worked = sample_cpu ? worked_ms() : 0;
   paint(next, p, turn);
-  cost.ms += GetTickCount() - begun; worked = worked_ms() - worked; if (worked < 10000) cost.cpu += worked; cost.n++;
+  cost.ms += GetTickCount() - begun;
+  if (sample_cpu) { worked = worked_ms() - worked; if (worked < 10000) { cost.cpu += worked; cost.cpu_n++; } }
+  cost.n++;
   /* only now, so that next to nothing can happen between this look and the change */
   if (!read_register(FIRST, &a) || !read_register(SECOND, &b)) return give_up("the display's driver does not answer", GetLastError(), 0);
   if (!no_order && !read_register(ORDER, &order)) {
@@ -583,7 +595,10 @@ int plane_draw(const cluster_picture *p, int turn)     /* 0: it does not work, n
   if (frames % 900 == 30) {
     u32 all = cost.n * (GROUPS * H / 100);
     LOG("[plane] %u frames, taken back %u times, the slowest took %u ms; %u of 100 points written, %u ms waited for each; %u of 100 rows left as they were", frames, taken, slowest, (desk[0].put + desk[1].put) / all, cost.waited / cost.n, (desk[0].left + desk[1].left) / (cost.n * H / 100));
-    LOG("[plane] painting took %u ms for each, %u of them at work; %u of 100 rows by the second painter; %u of 100 points were others by so little that they were left", cost.ms / cost.n, cost.cpu / cost.n, cost.helped * 100 / (cost.n * (H / 16)), (desk[0].near + desk[1].near) / all);
+    if (is30)
+      LOG("[plane] painting took %u ms for each, %u of them at work; %u of 100 rows by the second painter; %u of 100 points were others by so little that they were left", cost.ms / cost.n, cost.cpu_n ? cost.cpu / cost.cpu_n : 0, cost.helped * 100 / (cost.n * (H / 16)), (desk[0].near + desk[1].near) / all);
+    else
+      LOG("[plane] painting took %u ms for each", cost.ms / cost.n);
     memset(&cost, 0, sizeof cost);
     for (int i = 0; i < 2; i++) desk[i].put = desk[i].left = desk[i].near = 0;
   }

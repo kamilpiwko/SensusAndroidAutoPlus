@@ -9,7 +9,19 @@ static DWORD (*body)(void *);
 static DWORD WINAPI enter(void *a) { return body(a); }
 static int refuse;
 static HANDLE life;
-static HANDLE thread_start(const char *n, DWORD (*fn)(void *), void *arg, DWORD stack, int prio) { (void)n; (void)stack; (void)prio; if (refuse) return 0; body = fn; return life = CreateThread(0, 0, enter, arg, 0, 0); }
+static HANDLE thread_start(const char *n, DWORD (*fn)(void *), void *arg, DWORD stack, int prio)
+{
+  (void)n; (void)stack; (void)prio;
+  if (refuse) return 0;
+  body = fn;
+  HANDLE h = CreateThread(0, 0, enter, arg, 0, 0);
+  if (h) {
+    if (life) CloseHandle(life);
+    life = 0;
+    DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &life, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  }
+  return h;
+}
 #include "bands_under_test.c"
 
 enum { ROWS = 480 };

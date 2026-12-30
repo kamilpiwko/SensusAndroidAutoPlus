@@ -59,7 +59,11 @@ static volatile u32 busy;                              /* when the graph thread 
 static volatile int need_key = 1, ended;
 static volatile int want_x, want_y, want_w, want_h, rows;
 static volatile int nowhere;                           /* the picture has no place: the app is a tile, or shows its own pages */
-static int up_x, up_y, up_w, up_h, aside, waits = -2;  /* aside: something else took the display; the picture waits for the mode it knew */
+static volatile int aside, waits = -2;               /* aside: something else took the display; the picture waits for the mode it knew */
+static volatile int cover_lk, place_lk;
+static void spin_in(volatile int *l) { while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) Sleep(1); }
+static void spin_out(volatile int *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+static int up_x, up_y, up_w, up_h;
 /* Something covers the screen, the car has said: see graph30_car_says. covered: the number of that word; home: the display's mode before it, if
  * the picture was up; went: the display has changed since */
 enum { CAR_LEAST = 1000, CAR_MOST = 5000, CAR_BACK = 500 };
@@ -462,21 +466,22 @@ static volatile u32 dec_in, dec_out;                   /* protected by pace_lk; 
 typedef struct { u32 n, sum[4], most[4], moves, came, came_most, came_late, shown, shown_most, shown_late, shown_close, paused, left; } pace_stats;
 static pace_stats pace;
 static when last_when;
-static u32 last_shown, idle_in, idle_out, idle_since, pace_touch_lines;
+static u32 last_shown, idle_in, idle_out, idle_since, pace_touch_lines, pending_touch, pending_touch_came;
 static volatile int pace_lost;
 /* What waits behind a picture that has come out of the decoder. The renderer takes one in 33 ms and the phone makes one in 33 ms, so a queue that
  * has once arisen never goes away by itself (seen in a car: five to seven inside the decoder for as long as the car was driven, 200 to 330 ms).
  * So one that is DECODED, which no other needs any more, is passed over now and then until at most BEHIND wait. The renderer takes the next
  * one in the same 33 ms: the picture does not stop. Never two within APART, none of the FIRST, never the newest one. */
 enum { BEHIND = 1, APART = 8, FIRST = 3, VAIN = 24 };
-static struct { u32 taken, apart, vain; } line;        /* since the filters started; since the last one passed over; passed over since the queue was last short */
+static struct { u32 taken, apart, vain, trips; int behind_limit, no_skip; } line = { 0, 0, 0, 0, BEHIND, 0 };        /* since the filters started; since the last one passed over; passed over since the queue was last short */
 static void pace_anew(void)
 {
   lock_in((void *)&pace_lk);
   pace_lost = 0; dec_in = dec_out = 0;
-  memset(&line, 0, sizeof line); memset(&pace, 0, sizeof pace);
+  memset(&line, 0, sizeof line); line.behind_limit = BEHIND; memset(&pace, 0, sizeof pace);
   last_when.known = 0; last_shown = 0;
   idle_in = idle_out = idle_since = 0;
+  pending_touch = pending_touch_came = 0;
   lock_out((void *)&pace_lk);
 }
 static void pace_in(const when *w)
@@ -497,9 +502,10 @@ static void pace_idle(void)                            /* the graph thread, with
   u32 fed_now = __atomic_load_n(&I.fed, __ATOMIC_ACQUIRE);
   u32 dec_now = __atomic_load_n(&I.decoded, __ATOMIC_ACQUIRE);
   int in_now = __atomic_load_n(&inside, __ATOMIC_ACQUIRE);
+  u32 wait_ms = pace_lost ? 500u : 1000u;
   if (idle_in != fed_now || idle_out != dec_now || in_now || !idle_since) {
     idle_in = fed_now; idle_out = dec_now; idle_since = t;
-  } else if (t - idle_since >= 500 && (pace_lost || dec_in != dec_out)) {
+  } else if (t - idle_since >= wait_ms && (pace_lost || dec_in != dec_out)) {
     dec_out = dec_in; line.vain = 0; pace_lost = 0;
   }
   lock_out((void *)&pace_lk);
@@ -553,15 +559,21 @@ static hr give_on(void *sample)
   line.apart++;
   if (line.taken >= FIRST && known && !pace_lost) {
     int behind = (int)((u32)(dec_in - dec_out) + wq);
-    if (behind <= BEHIND) line.vain = 0;
-    else if (!late && line.apart >= APART) {
+    if (behind <= line.behind_limit) line.vain = 0;
+    else if (!late && !line.no_skip && line.apart >= APART) {
       if (line.vain++ < VAIN) late = 1;
-      else { pace_lost = 1; log_vain = 1; log_behind = behind; }
+      else {
+        pace_lost = 1; log_vain = 1; log_behind = behind;
+        line.trips++;
+        if (line.trips == 2) { int lim = behind > 8 ? 8 : behind; if (lim > line.behind_limit) line.behind_limit = lim; }
+        else if (line.trips >= 3) line.no_skip = 1;
+      }
     }
   }
   if (late) {
     line.apart = 0;
     pace.left++;
+    if (known && w.touch && !pending_touch) { pending_touch = w.touch; pending_touch_came = w.came; }
     if (known && w.known && last_when.known && w.stamp - last_when.stamp <= ONE_MOVE) { last_when.stamp = w.stamp; last_when.came = w.came; }     /* not a pause of the phone's */
   }
   lock_out((void *)&pace_lk);
@@ -594,12 +606,15 @@ static hr give_on(void *sample)
         }
       }
       last_when = w; last_shown = done;
-      if (w.touch) {
+      u32 use_touch = 0, use_came = 0;
+      if (pending_touch) { use_touch = pending_touch; use_came = pending_touch_came; pending_touch = 0; }
+      else if (known && w.touch) { use_touch = w.touch; use_came = w.came; }
+      if (use_touch) {
         u32 ln = pace_touch_lines++;
         if (ln < 40 || (ln + 1) % 10 == 0) {
           do_touch = 1;
-          touch_wait = w.came - (w.touch & ~1u);
-          touch_ren = done - w.came;
+          touch_wait = use_came - use_touch;
+          touch_ren = done - use_came;
         }
       }
       if (++pace.n >= PACE) { snap = pace; memset(&pace, 0, sizeof pace); }
@@ -781,8 +796,11 @@ static int show(int old)
   int ok = 0;
   if (!take(pm, 150)) return 0;
   if (!on && gate) {
-    mode = old; on = 1; FENCE();
+    spin_in(&place_lk);
     up_x = want_x; up_y = want_y; up_w = want_w; up_h = want_h;
+    spin_out(&place_lk);
+    if (!up_w) { __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); ReleaseMutex(pm); return 0; }
+    mode = old; on = 1; FENCE();
     note(old);
     ok = plane_show(old, up_x, up_y, up_w, up_h);
     LOG("[graph] the picture is put on the screen at %d,%d %dx%d, the mode was %d: %s", up_x, up_y, up_w, up_h, old, ok ? "up" : "refused, and undone");
@@ -803,29 +821,48 @@ void graph30_car_says(int s)
   int was = on, m;
   if (s == 0 || s == 1) {
     m = was ? mode : -1;
-    covered = 0; uncovered = 0; went = 0; home = m; cover_up = was; cover_word = s; cover_at = t; FENCE();
-    covered = ++words; FENCE();
+    spin_in(&cover_lk);
+    uncovered = 0; went = 0; home = m; cover_up = was; cover_word = s; cover_at = t;
+    int w = ++words;
+    if (!w) w = ++words;
+    __atomic_store_n(&covered, w, __ATOMIC_RELEASE);
+    spin_out(&cover_lk);
     hide();
     LOG("[graph] the car says %d, something covers the screen: the picture %s, %u ms after the word was read", s, !was ? "was not up" : on ? "does NOT go away" : "is away", GetTickCount() - t);
   } else {
-    if (covered && s >= 2 && s <= 4) uncovered = 1;
+    spin_in(&cover_lk);
+    if (__atomic_load_n(&covered, __ATOMIC_ACQUIRE) && s >= 2 && s <= 4) uncovered = 1;
+    spin_out(&cover_lk);
     LOG("[graph] the car says %d", s);
   }
 }
 static int still_covered(int no, int m)                /* graph thread, ten times a second */
 {
-  u32 t = GetTickCount(), age = t - cover_at;
+  u32 t = GetTickCount(), age = 0;
+  int log_went = 0, log_done = 0, log_vain = 0, cw = 0, v = 0, w = 0, unc = 0, ret = 1;
+  spin_in(&cover_lk);
+  if (__atomic_load_n(&covered, __ATOMIC_ACQUIRE) != no) { spin_out(&cover_lk); return 1; }
+  age = t - cover_at;
   int there = m < 0 || (home >= 0 ? m == home : m != PLANE_MODE && m != FILM_MODE);
   if (m == PLANE_MODE && !went && age >= CAR_MOST) there = 1;     /* it does not leave our mode, whatever we do */
-  if (!there && m != PLANE_MODE && !went && covered == no) { went = 1; LOG("[graph] the display went to mode %d, %u ms after the car's word", m, age); }
-  if (!there) { back_at = 0; return 1; }
+  if (!there && m != PLANE_MODE && !went) { went = 1; log_went = 1; }
+  if (!there) {
+    back_at = 0;
+    spin_out(&cover_lk);
+    if (log_went) LOG("[graph] the display went to mode %d, %u ms after the car's word", m, age);
+    return 1;
+  }
   if (!back_at) back_at = t ? t : 1;
-  if (went ? t - back_at < CAR_BACK : uncovered ? age < CAR_LEAST : age < CAR_MOST) return 1;
-  LOG("[graph] nothing covers the screen any more, %u ms after the car's word: %s", age, went ? "the display is back in its mode" : uncovered ? "the car says so" : "the display never changed");
+  if (went ? t - back_at < CAR_BACK : uncovered ? age < CAR_LEAST : age < CAR_MOST) { spin_out(&cover_lk); return 1; }
+  log_done = 1; w = went; unc = uncovered; cw = cover_word;
   if (went || uncovered) vain[cover_word] = 0;
-  else if (cover_up && ++vain[cover_word]) LOG("[graph] the car's word %d has meant nothing %d times in a row", cover_word, vain[cover_word]);
+  else if (cover_up && ++vain[cover_word]) { log_vain = 1; v = vain[cover_word]; }
   back_at = 0;
-  return !__atomic_compare_exchange_n(&covered, &no, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);     /* not a word that has just come */
+  ret = !__atomic_compare_exchange_n(&covered, &no, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);     /* not a word that has just come */
+  spin_out(&cover_lk);
+  if (log_done) LOG("[graph] nothing covers the screen any more, %u ms after the car's word: %s", age, w ? "the display is back in its mode" : unc ? "the car says so" : "the display never changed");
+  if (log_vain) LOG("[graph] the car's word %d has meant nothing %d times in a row", cw, v);
+  return ret;
 }
 
 /* While the car has something else on the screen, the camera or the parking sensors, or the app is a tile or shows its own pages, the filters
@@ -871,12 +908,15 @@ static int cure(const char *who, hr r)                 /* graph thread: they ref
 /* each round of the graph thread: is the picture wanted, may it be up, and is the display still ours */
 static void guard(void)
 {
-  static u32 looked;
+  static u32 looked, left_looked;
   u32 t = GetTickCount();
-  int s = state, m, no = covered;
-  if (left_up && !on && t - looked >= 100 && plane_mode() == mode && take(pm, 150)) {
-    if (left_up && !on) { plane_hide(mode); LOG("[graph] the display is in its old mode again: what was left of the picture is taken away"); }
-    ReleaseMutex(pm);
+  int s = state, m, no = __atomic_load_n(&covered, __ATOMIC_ACQUIRE);
+  if (left_up && !on && t - left_looked >= 100) {
+    left_looked = t;
+    if (plane_mode() == mode && take(pm, 150)) {
+      if (left_up && !on) { plane_hide(mode); LOG("[graph] the display is in its old mode again: what was left of the picture is taken away"); }
+      ReleaseMutex(pm);
+    }
   }
   if (no) {
     if (on || gate) hide();
@@ -885,37 +925,42 @@ static void guard(void)
     looked = t;
     if (still_covered(no, plane_mode())) return;
   }
-  if (!want_w) { if (on || gate) hide(); if (nowhere && started) part(); return; }
-  if (on && (want_x != up_x || want_y != up_y || want_w != up_w || want_h != up_h)) hide();
+  int wx, wy, ww, wh;
+  spin_in(&place_lk);
+  wx = want_x; wy = want_y; ww = want_w; wh = want_h;
+  spin_out(&place_lk);
+  if (!ww) { if (on || gate) hide(); if (__atomic_load_n(&nowhere, __ATOMIC_ACQUIRE) && __atomic_load_n(&started, __ATOMIC_ACQUIRE)) part(); return; }
+  if (on && (wx != up_x || wy != up_y || ww != up_w || wh != up_h)) hide();
   if (t - looked < 100) return;
   looked = t;
   m = plane_mode();
   if (on) {
-    if (m != PLANE_MODE) { LOG("[graph] the display went to mode %d: the picture steps aside", m); aside = 1; hide(); part(); }
+    if (m != PLANE_MODE) { LOG("[graph] the display went to mode %d: the picture steps aside", m); __atomic_store_n(&aside, 1, __ATOMIC_RELEASE); hide(); part(); }
     else if (started && s == G30_READY && __atomic_load_n(&I.fed, __ATOMIC_ACQUIRE) - up_fed >= 10 && t - up_at > 6000) fail("pictures go into the decoder and none comes out", 0);
     return;
   }
   if (s != G30_READY && s != G30_PICTURE) return;
-  if (m < 0 || m == PLANE_MODE || m == FILM_MODE || (aside && m != mode)) {
-    if (waits != m) { waits = m; LOG("[graph] the display is in mode %d, which is another's: the picture waits", m); }
+  if (m < 0 || m == PLANE_MODE || m == FILM_MODE || (__atomic_load_n(&aside, __ATOMIC_ACQUIRE) && m != mode)) {
+    if (__atomic_load_n(&waits, __ATOMIC_ACQUIRE) != m) { __atomic_store_n(&waits, m, __ATOMIC_RELEASE); LOG("[graph] the display is in mode %d, which is another's: the picture waits", m); }
     return;
   }
-  waits = -2; aside = 0;
+  __atomic_store_n(&waits, -2, __ATOMIC_RELEASE);
+  __atomic_store_n(&aside, 0, __ATOMIC_RELEASE);
   if (need_key) return;                                /* and the gate stays closed: nothing may reach the renderer before its plane is up */
   if (!join()) return;
-  if (quit || state == G30_FAILED || !want_w || covered || need_key) return;     /* that took a while: R may have been chosen again */
-  if (shows && plane_mode() != m) { mode = m; aside = 1; part(); return; }
+  if (quit || state == G30_FAILED || !__atomic_load_n(&want_w, __ATOMIC_ACQUIRE) || __atomic_load_n(&covered, __ATOMIC_ACQUIRE) || need_key) return;     /* that took a while: R may have been chosen again */
+  if (shows && plane_mode() != m) { mode = m; __atomic_store_n(&aside, 1, __ATOMIC_RELEASE); part(); return; }
   __atomic_store_n(&gate, 1, __ATOMIC_RELEASE); FENCE();
   show(m);
-  if (!want_w || covered) hide();                      /* said while it came up */
+  if (!__atomic_load_n(&want_w, __ATOMIC_ACQUIRE) || __atomic_load_n(&covered, __ATOMIC_ACQUIRE)) hide();                      /* said while it came up */
 }
 int graph30_wants_key(void)
 {
   u32 t = GetTickCount();
   int s = state;
-  if (!want_w || covered || !need_key || waits != -2 || (s != G30_READY && s != G30_PICTURE)) { key_since = 0; return 0; }
+  if (!__atomic_load_n(&want_w, __ATOMIC_ACQUIRE) || __atomic_load_n(&covered, __ATOMIC_ACQUIRE) || !need_key || __atomic_load_n(&waits, __ATOMIC_ACQUIRE) != -2 || (s != G30_READY && s != G30_PICTURE)) { key_since = 0; return 0; }
   if (!key_since) { key_since = t ? t : 1; return 0; }
-  if (t - key_since < (away ? 250u : 1000u) || (key_asked && t - key_asked < 3000)) return 0;
+  if (t - key_since < (__atomic_load_n(&away, __ATOMIC_ACQUIRE) ? 250u : 1000u) || (key_asked && t - key_asked < 3000)) return 0;
   asks++;
   if (++key_asks > 5) { fail("the phone sends no whole picture", 0); return 0; }
   key_asked = t ? t : 1;
@@ -923,9 +968,23 @@ int graph30_wants_key(void)
 }
 void graph30_place(int x, int y, int w, int h)
 {
-  nowhere = w <= 0 || h <= 0;
-  if (nowhere) { want_w = 0; aside = 0; if (went) home = -1; hide(); return; }
-  want_w = 0; want_x = x; want_y = y; want_h = h; want_w = w;
+  int nw = w <= 0 || h <= 0;
+  __atomic_store_n(&nowhere, nw, __ATOMIC_RELEASE);
+  if (nw) {
+    spin_in(&place_lk);
+    __atomic_store_n(&want_w, 0, __ATOMIC_RELEASE);
+    spin_out(&place_lk);
+    __atomic_store_n(&aside, 0, __ATOMIC_RELEASE);
+    spin_in(&cover_lk);
+    if (went) home = -1;
+    spin_out(&cover_lk);
+    hide();
+    return;
+  }
+  spin_in(&place_lk);
+  want_x = x; want_y = y; want_h = h;
+  __atomic_store_n(&want_w, w, __ATOMIC_RELEASE);
+  spin_out(&place_lk);
   if (qev) SetEvent(qev);
 }
 
@@ -1009,10 +1068,13 @@ int graph30_open(int w, int h, int from, int wide, int pw, int ph)
   P.dw = pw & ~3; P.dh = (P.dw * h / wide) & ~3;       /* as large as fits, in the picture's own shape; the renderer wants multiples of 4 */
   if (P.dh > (ph & ~3)) { P.dh = ph & ~3; P.dw = (P.dh * wide / h) & ~3; }
   g = gcd(P.dw * h, P.dh * wide); P.ax = P.dw * h / g; P.ay = P.dh * wide / g;
-  memset(&I, 0, sizeof I); I.sw = cfg_w; I.sh = cfg_h;
+  nsps = npps = cfg_w = cfg_h = numbers = 0;
+  memset(&I, 0, sizeof I);
   memset(&next_when, 0, sizeof next_when);
   tables();
-  __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); lit = quit = 0; __atomic_store_n(&started, 0, __ATOMIC_RELEASE); __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); __atomic_store_n(&away, 0, __ATOMIC_RELEASE); cures = 0; aside = 0; waits = -2; key_since = key_asked = key_asks = 0;
+  __atomic_store_n(&gate, 0, __ATOMIC_RELEASE); lit = quit = 0; __atomic_store_n(&started, 0, __ATOMIC_RELEASE); __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); __atomic_store_n(&away, 0, __ATOMIC_RELEASE); cures = 0;
+  __atomic_store_n(&aside, 0, __ATOMIC_RELEASE); __atomic_store_n(&waits, -2, __ATOMIC_RELEASE);
+  key_since = key_asked = key_asks = 0;
   if (!take(qm, 100)) { fail("the queue is held", 0); ReleaseMutex(cm); return 0; }
   old = take_all(); need_key = 1;
   state = G30_OPENING; FENCE();
@@ -1040,4 +1102,4 @@ int graph30_close(void)
   return r && hide();
 }
 
-void graph30_end(void) { ended = 1; want_w = 0; graph30_close(); }
+void graph30_end(void) { __atomic_store_n(&ended, 1, __ATOMIC_RELEASE); spin_in(&place_lk); __atomic_store_n(&want_w, 0, __ATOMIC_RELEASE); spin_out(&place_lk); graph30_close(); }

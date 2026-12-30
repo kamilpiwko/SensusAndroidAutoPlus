@@ -20,6 +20,7 @@ int  cluster_turn(void);                               /* puts the next turn int
 
 /* bands.c: a picture painted by two threads, for plane.c on an IHU 3.0 */
 int  bands_open(void);                                  /* 1 = there is a second painter */
+int  bands_died(void);                                  /* 1 = the helper died during the last bands_paint */
 u32  bands_paint(void (*fn)(int who, int from, int to), int rows);     /* who: 0 the caller, 1 the helper. Back when all is painted; how many stripes of 16 rows the helper did */
 
 /* clusterdec.c: one thread uses it: cluster.c's on an IHU 3.0, map.c's on the others */

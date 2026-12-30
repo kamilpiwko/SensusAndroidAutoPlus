@@ -24,6 +24,9 @@ static u8 *turn_fresh;
 static u32 turn_fresh_n;
 static volatile int turn_news;
 static char turn_file[300];                            /* "": this turn has none */
+static u8 *smaller(const u8 *p, u32 n, u32 *out);
+static int narrow(char *to, int cap, const wchar_t *path);
+
 void dim_turn_picture(const u8 *p, u32 n)
 {
   static u32 last_n, last_sum;
@@ -31,11 +34,12 @@ void dim_turn_picture(const u8 *p, u32 n)
   for (u32 i = 0; i < n; i += 7) sum = sum * 31 + p[i];
   if (n == last_n && sum == last_sum) return;          /* the same again, every few seconds */
   last_n = n; last_sum = sum;
-  u8 *b = n && n <= PICTURE_MOST ? ihu_alloc(n) : 0;
+  u8 *b = n && n <= (4u << 20) ? ihu_alloc(n) : 0;
   if (b) memcpy(b, p, n);
   lock_in(&lk);
   u8 *old = turn_fresh;
-  turn_fresh = b; turn_fresh_n = b ? n : 0; turn_news = 1;
+  turn_fresh = b; turn_fresh_n = b ? n : 0;
+  __atomic_store_n(&turn_news, 1, __ATOMIC_RELEASE);
   lock_out(&lk);
   if (old) ihu_free(old);
 }
@@ -47,15 +51,18 @@ static void take_turn_picture(void)
   lock_in(&lk);
   u8 *b = turn_fresh;
   u32 n = turn_fresh_n;
-  turn_fresh = 0; turn_news = 0;
+  turn_fresh = 0;
+  __atomic_store_n(&turn_news, 0, __ATOMIC_RELEASE);
   lock_out(&lk);
   turn_file[0] = 0;
   if (!b) return;
+  int known = n >= 8 && ((b[0] == 0x89 && b[1] == 'P') || (b[0] == 0xFF && b[1] == 0xD8) || (b[0] == 'B' && b[1] == 'M'));
+  if (!known || n > PICTURE_MOST) { u8 *s = smaller(b, n, &n); ihu_free(b); b = s; if (!b) return; }
   turn = (turn + 1) % 4;                               /* another name each time: the display may keep a picture by its name */
   wsprintfW(w, L"%sturnpic%d.img", g_data, turn);
   HANDLE h = CreateFileW(w, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
   if (h != INVALID_HANDLE_VALUE) { WriteFile(h, b, n, &put, 0); CloseHandle(h); }
-  if (put == n) { for (int i = 0; i < 299 && w[i]; i++) { turn_file[i] = (char)w[i]; turn_file[i + 1] = 0; } }
+  if (put == n) narrow(turn_file, sizeof turn_file, w);
   if (told++ < 6) {                                    /* the first few in the log, to be looked at: what such a picture is like is not known yet */
     char x[100]; u32 k = n < 24 ? n : 24;              /* how it begins says what kind of picture it is; all of it filled the log */
     for (u32 j = 0; j < k; j++) fmt(x + 2 * j, 3, "%02x", b[j]);
@@ -78,7 +85,8 @@ void dim_cover(const u8 *p, u32 n)
   if (b) memcpy(b, p, n);
   lock_in(&lk);
   u8 *old = fresh;
-  fresh = b; fresh_n = b ? n : 0; news = 1;
+  fresh = b; fresh_n = b ? n : 0;
+  __atomic_store_n(&news, 1, __ATOMIC_RELEASE);
   if (other) art_number = 0;                           /* the map may be drawn before the new one is ready: rather none than the last song's */
   lock_out(&lk);
   if (old) ihu_free(old);
@@ -89,7 +97,7 @@ void dim_cover_file(char *to, u32 cap)
   fmt(to, cap, "%s", cover);
   lock_out(&lk);
 }
-void dim_again(void) { again = 1; }                    /* the car has given the sound back */
+void dim_again(void) { __atomic_store_n(&again, 1, __ATOMIC_RELEASE); }                    /* the car has given the sound back */
 
 /* ---- the cover ---- */
 static void le(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
@@ -192,7 +200,8 @@ static void take_cover(int none)                       /* none: the car's own li
   lock_in(&lk);
   u8 *b = fresh;
   u32 n = fresh_n;
-  fresh = 0; news = 0;
+  fresh = 0;
+  __atomic_store_n(&news, 0, __ATOMIC_RELEASE);
   cover[0] = 0;
   lock_out(&lk);
   take_art(g_set.map_song && g_set.map == MAP_LIVE ? b : 0, n);
@@ -370,17 +379,17 @@ static DWORD dim_thread(void *unused)
   u32 at = 0, wait = 0, sent = 0, map_at = 0, map_seen = 0;
   (void)unused;
   for (;; Sleep(200)) {
-    if (news) take_cover(none);
+    if (__atomic_load_n(&news, __ATOMIC_ACQUIRE)) take_cover(none);
     if (none) continue;
-    if (turn_news) take_turn_picture();
+    if (__atomic_load_n(&turn_news, __ATOMIC_ACQUIRE)) take_turn_picture();
     session_ui(&u);
     if (map_shown()) map_seen = GetTickCount();
+    int o = __atomic_load_n(&sound_ours, __ATOMIC_ACQUIRE);
     if (!g_set.map || u.stage != AA_RUNNING || (map_file[0] && GetTickCount() - map_seen > 3000)) { map_file[0] = 0; map_at = 0; }      /* a stream that begins anew has none for a moment */
-    else if (map_shown() && (g_set.map == 2 || !(g_set.display == 2 && u.guiding)) && (!map_at || GetTickCount() - map_at >= (sound_ours ? MAP_EVERY : 4 * MAP_EVERY))) { map_at = GetTickCount() | 1; take_map(); }
+    else if (map_shown() && (g_set.map == 2 || !(g_set.display == 2 && u.guiding)) && (!map_at || GetTickCount() - map_at >= (o ? MAP_EVERY : 4 * MAP_EVERY))) { map_at = GetTickCount() | 1; take_map(); }
     kind = wanted(&now, &u);
-    int o = sound_ours;
-    if (o != ours) { ours = o; if (o) again = 1; LOG("[dim] the sound is %s: the car shows %s", o ? "ours" : "another's", o ? "what we give" : "that one"); }
-    if (again) { again = 0; if (kind) memset(&shown, 1, 1); }      /* the car may have shown another's meanwhile */
+    if (o != ours) { ours = o; if (o) __atomic_store_n(&again, 1, __ATOMIC_RELEASE); LOG("[dim] the sound is %s: the car shows %s", o ? "ours" : "another's", o ? "what we give" : "that one"); }
+    if (__atomic_exchange_n(&again, 0, __ATOMIC_ACQ_REL)) { if (kind) memset(&shown, 1, 1); }      /* the car may have shown another's meanwhile */
     u32 since = GetTickCount() - at;
     if (since < wait) continue;
     if (same(&now, &shown)) {                          /* The car drops an update while it is busy with the last one, and says nothing: so the last one goes twice. */
